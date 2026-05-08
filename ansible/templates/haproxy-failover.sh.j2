@@ -1,0 +1,54 @@
+#!/bin/bash
+# ============================================================================
+# haproxy-failover.sh
+# 수동 Failover / Failback 스크립트
+# 사용: haproxy-failover.sh [proxy-01|proxy-02]
+#   proxy-02 → Failover  (proxy-01 장애 시 proxy-02로 EIP 이동)
+#   proxy-01 → Failback  (proxy-01 복구 후 원복)
+# 자동 생성: ansible/13_install-haproxy.yml
+# ============================================================================
+set -euo pipefail
+
+REGION="{{ aws_region }}"
+TARGET="${1:-}"
+
+if [ -z "$TARGET" ]; then
+    echo "사용법: $0 [proxy-01|proxy-02]"
+    echo "  proxy-02: Failover  — EIP를 proxy-02로 이동"
+    echo "  proxy-01: Failback  — EIP를 proxy-01로 원복"
+    exit 1
+fi
+
+# VIP EIP Allocation ID 조회
+ALLOC_ID=$(aws ec2 describe-addresses \
+    --region "$REGION" \
+    --filters "Name=tag:Name,Values=*proxy-vip*" \
+    --query "Addresses[0].AllocationId" \
+    --output text)
+
+if [ -z "$ALLOC_ID" ] || [ "$ALLOC_ID" = "None" ]; then
+    echo "ERROR: VIP EIP를 찾을 수 없음. IAM 권한 또는 EIP 태그를 확인하세요."
+    exit 1
+fi
+
+# 대상 인스턴스 ID 조회 (Name 태그 기반)
+INSTANCE_ID=$(aws ec2 describe-instances \
+    --region "$REGION" \
+    --filters "Name=tag:Name,Values=*${TARGET}*" "Name=instance-state-name,Values=running" \
+    --query "Reservations[0].Instances[0].InstanceId" \
+    --output text)
+
+if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
+    echo "ERROR: ${TARGET} 인스턴스를 찾을 수 없음 (running 상태 확인)"
+    exit 1
+fi
+
+echo "EIP($ALLOC_ID) → $TARGET($INSTANCE_ID) 로 이동 중..."
+
+aws ec2 associate-address \
+    --instance-id "$INSTANCE_ID" \
+    --allocation-id "$ALLOC_ID" \
+    --allow-reassociation \
+    --region "$REGION"
+
+echo "완료: 약 10초 후 트래픽이 $TARGET 으로 전환됩니다."

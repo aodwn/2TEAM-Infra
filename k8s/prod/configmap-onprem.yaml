@@ -1,0 +1,22 @@
+# ────────────────────────────────────────────────────────────
+# ConfigMap — Failback 시 (온프레미스 DB 원복)
+# DB_HOST를 온프레미스 Primary IP로 복원
+#
+# [Failback 절차 — failback.sh Step 6]
+# 1. kubectl apply -f configmap-onprem.yaml -n prod
+# 2. kubectl rollout restart deployment/backend -n prod
+# 3. kubectl rollout restart deployment/frontend -n prod
+# ────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: prod
+data:
+  DB_HOST: "10.0.20.233"
+  DB_PORT: "5432"
+  DB_NAME: "hometax_db"
+  DB_SCHEMA: "public"
+  APP_ENV: "production"
+  APP_PORT: "8080"
+  MANAGEMENT_ENDPOINTS: "health,info,prometheus"

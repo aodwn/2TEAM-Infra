@@ -1,0 +1,105 @@
+global:
+  imagePullSecrets:
+    - name: harbor-secret
+  image:
+    repository: "{{ harbor_ip }}/library/argocd"
+    tag: "v2.9.0"
+
+server:
+  service:
+    type: NodePort
+    nodePortHttps: 30443
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+controller:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+repoServer:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+redis:
+  image:
+    repository: "{{ harbor_ip }}/library/redis"
+    tag: "7.0.11"
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+dex:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+applicationSet:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+notifications:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+  notifiers:
+    service.webhook.slack: |
+      url: {{ slack_webhook_url }}
+      headers:
+        - name: Content-Type
+          value: application/json
+
+  triggers:
+    trigger.on-sync-failed: |
+      - when: app.status.operationState.phase in ['Error', 'Failed']
+        send: [app-sync-failed]
+    trigger.on-sync-succeeded: |
+      - when: app.status.operationState.phase in ['Succeeded']
+        send: [app-sync-succeeded]
+
+  templates:
+    template.app-sync-failed: |
+      webhook:
+        slack:
+          method: POST
+          body: |
+            {
+              "text": ":red_circle: *[배포 실패]* `{{ "{{" }}.app.metadata.name{{ "}}" }}`\n*브랜치:* {{ "{{" }}.app.spec.source.targetRevision{{ "}}" }}\n*에러:* {{ "{{" }}.app.status.operationState.message{{ "}}" }}"
+            }
+    template.app-sync-succeeded: |
+      webhook:
+        slack:
+          method: POST
+          body: |
+            {
+              "text": ":large_green_circle: *[배포 성공]* `{{ "{{" }}.app.metadata.name{{ "}}" }}`\n*브랜치:* {{ "{{" }}.app.spec.source.targetRevision{{ "}}" }}\n*리비전:* {{ "{{" }}.app.status.sync.revision{{ "}}" }}"
+            }
+
+  subscriptions:
+    - recipients:
+        - webhook:slack
+      triggers:
+        - on-sync-failed
+        - on-sync-succeeded
+
+configs:
+  cm:
+    timeout.reconciliation: "0"   # webhook 사용으로 폴링 비활성화

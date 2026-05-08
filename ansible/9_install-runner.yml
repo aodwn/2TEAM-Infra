@@ -1,0 +1,63 @@
+- hosts: automation
+  become: yes
+
+  tasks:
+    - name: ubuntu 유저 docker 그룹 추가
+      user:
+        name: "{{ runner_user }}"
+        groups: docker
+        append: yes
+
+    - name: actions-runner 디렉토리 생성
+      file:
+        path: "{{ runner_dir }}"
+        state: directory
+        owner: "{{ runner_user }}"
+
+    - name: Runner 바이너리 다운로드 (NAT 필요)
+      get_url:
+        url: "https://github.com/actions/runner/releases/download/v{{ runner_version }}/actions-runner-linux-x64-{{ runner_version }}.tar.gz"
+        dest: "{{ runner_dir }}/runner.tar.gz"
+        owner: "{{ runner_user }}"
+        timeout: 120
+
+    - name: Runner 압축 해제
+      unarchive:
+        src: "{{ runner_dir }}/runner.tar.gz"
+        dest: "{{ runner_dir }}"
+        remote_src: yes
+        owner: "{{ runner_user }}"
+
+    - name: Runner 등록
+      become_user: "{{ runner_user }}"
+      command: >
+        ./config.sh
+        --url {{ github_repo_url }}
+        --token {{ runner_token }}
+        --unattended
+        --name "automation-runner"
+        --labels "self-hosted,linux,k8s"
+      args:
+        chdir: "{{ runner_dir }}"
+      when: runner_token is defined
+
+    - name: Runner 서비스 설치 및 시작
+      command: "{{ item }}"
+      args:
+        chdir: "{{ runner_dir }}"
+      loop:
+        - ./svc.sh install {{ runner_user }}
+        - ./svc.sh start
+      when: runner_token is defined
+
+    - name: Runner 상태 확인
+      command: ./svc.sh status
+      args:
+        chdir: "{{ runner_dir }}"
+      register: status
+      when: runner_token is defined
+
+    - name: 상태 출력
+      debug:
+        msg: "{{ status.stdout }}"
+      when: runner_token is defined

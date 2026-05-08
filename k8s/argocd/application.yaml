@@ -1,0 +1,76 @@
+# ────────────────────────────────────────────────────────────
+# ArgoCD Application 정의
+# ────────────────────────────────────────────────────────────
+# 목적: GitOps 방식을 통한 hometax 애플리케이션의 배포 자동화 및 상태 추적
+# 주요 기능:
+#   1. 자동 배포 (Automated Sync): Git의 Helm 차트 변경 시 클러스터에 자동 반영
+#   2. 자동 삭제 (Prune): Git에서 삭제된 리소스를 K8s 클러스터에서도 자동 제거
+#   3. 자동 복구 (Self-Heal): 수동으로 변경된 리소스를 Git의 상태로 자동 복구
+# ────────────────────────────────────────────────────────────
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: nts-dr
+  namespace: argocd
+  labels:
+    app: nts-dr
+    env: production
+spec:
+  # ArgoCD 프로젝트 설정 (기본값: default)
+  project: default
+
+  # 1. 소스 설정: 감시할 Git 레포지토리와 Helm 차트 경로
+  source:
+    # 인프라 관리용 GitHub 레포지토리 주소
+    repoURL: https://github.com/2Team-Sessac/2TEAM-Infra
+    # 감시할 브랜치 (기본: develop)
+    targetRevision: develop
+    # Helm 차트가 위치한 디렉토리 경로 (GitOps의 소스)
+    path: k8s/charts/hometax
+    
+    # Helm 관련 상세 설정
+    helm:
+      # 차트 내에서 사용할 설정 파일 지정
+      # values.yaml: Ansible이 렌더링 (인프라 변수)
+      # image-tags.yaml: CI가 관리 (image tag)
+      valueFiles:
+        - values.yaml
+        - image-tags.yaml
+
+  # 2. 대상 설정: 배포될 클러스터와 네임스페이스
+  destination:
+    # 현재 ArgoCD가 설치된 동일한 클러스터 내에 배포
+    server: https://kubernetes.default.svc
+    # 애플리케이션 파드들이 실행될 네임스페이스
+    namespace: prod
+
+  # 3. 동기화 정책 설정 (GitOps 핵심)
+  syncPolicy:
+    automated:
+      # Git에서 리소스가 삭제되면 클러스터에서도 즉시 삭제 (동기화)
+      prune: false
+      # 누군가 kubectl로 설정을 바꿨을 때 Git 상태로 강제 복구 (Self-Healing)
+      selfHeal: true
+    
+    syncOptions:
+    - CreateNamespace=true           # 대상 네임스페이스가 없으면 자동 생성
+    - PrunePropagationPolicy=foreground # 리소스 삭제 시 하위 리소스까지 순차 삭제
+    - PruneLast=true                 # 동기화의 마지막 단계에서 삭제 수행
+
+  # 4. HPA가 조정한 replicas를 ArgoCD가 Git 값으로 되돌리지 않도록 무시
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      name: frontend
+      jsonPointers:
+        - /spec/replicas
+    - group: apps
+      kind: Deployment
+      name: backend
+      jsonPointers:
+        - /spec/replicas
+
+  # 5. 관리 설정
+  # 롤백을 위해 유지할 최근 리비전 히스토리 개수
+  revisionHistoryLimit: 5

@@ -1,0 +1,105 @@
+# ==============================================================================
+# 0_install-k8s.yml
+# 목적: kubespray로 K8s 클러스터 구성 + kubeconfig 설정
+#
+# 실행 대상: automation (Control Plane)
+# 실행 순서: terraform apply → 이 플레이북 → 7,8,9,10번 플레이북
+#
+# 주의:
+#   - NAT가 붙어있어야 kubespray 및 K8s 이미지 다운로드 가능
+#   - worker 노드에 SSH 키가 있어야 함 (ansible_ssh_private_key_file)
+#   - 최초 실행 시 약 20~30분 소요
+# ==============================================================================
+- hosts: automation
+  become: yes
+  vars:
+    kubespray_version: "v2.24.0"
+    kubespray_dir: "/home/ubuntu/kubespray"
+    kubeconfig_src: "/root/.kube/config"
+    kubeconfig_dst: "/home/ubuntu/.kube/config"
+    inventory_src: "{{ playbook_dir }}/../k8s/cluster/kubespray-hosts.yaml"
+    ssh_key_path: "/home/ubuntu/.ssh/id_rsa"
+
+  tasks:
+    # ── 1. kubespray 클론 ──────────────────────────────────────────────────
+    - name: kubespray 디렉토리 확인
+      stat:
+        path: "{{ kubespray_dir }}"
+      register: kubespray_stat
+
+    - name: kubespray 클론 (없을 때만)
+      git:
+        repo: "https://github.com/kubernetes-sigs/kubespray.git"
+        dest: "{{ kubespray_dir }}"
+        version: "{{ kubespray_version }}"
+        depth: 1
+      when: not kubespray_stat.stat.exists
+
+    # ── 2. Python 의존성 설치 ─────────────────────────────────────────────
+    - name: kubespray requirements 설치
+      pip:
+        requirements: "{{ kubespray_dir }}/requirements.txt"
+        executable: pip3
+
+    # ── 3. inventory 복사 ────────────────────────────────────────────────
+    - name: kubespray inventory 디렉토리 생성
+      file:
+        path: "{{ kubespray_dir }}/inventory/mycluster"
+        state: directory
+        mode: "0755"
+
+    - name: kubespray-hosts.yaml → kubespray inventory 복사
+      copy:
+        src: "{{ inventory_src }}"
+        dest: "{{ kubespray_dir }}/inventory/mycluster/hosts.yaml"
+        remote_src: no
+
+    # ── 4. K8s 클러스터 구성 ─────────────────────────────────────────────
+    - name: kubespray cluster.yml 실행 (20~30분 소요)
+      command: >
+        ansible-playbook
+        -i inventory/mycluster/hosts.yaml
+        --become --become-user=root
+        -e ansible_ssh_private_key_file={{ ssh_key_path }}
+        cluster.yml
+      args:
+        chdir: "{{ kubespray_dir }}"
+      register: kubespray_result
+      async: 3600    # 최대 1시간 대기
+      poll: 30       # 30초마다 상태 확인
+
+    - name: kubespray 실행 결과 출력
+      debug:
+        msg: "{{ kubespray_result.stdout_lines[-20:] }}"
+      when: kubespray_result.stdout_lines is defined
+
+    # ── 5. kubeconfig 설정 ───────────────────────────────────────────────
+    - name: .kube 디렉토리 생성
+      file:
+        path: "/home/ubuntu/.kube"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    - name: kubeconfig 복사
+      copy:
+        src: "{{ kubeconfig_src }}"
+        dest: "{{ kubeconfig_dst }}"
+        remote_src: yes
+        owner: ubuntu
+        group: ubuntu
+        mode: "0600"
+
+    # ── 6. 클러스터 동작 확인 ────────────────────────────────────────────
+    - name: 노드 상태 확인
+      command: kubectl get nodes
+      become_user: ubuntu
+      register: nodes
+      retries: 10
+      delay: 15
+      until: nodes.rc == 0
+
+    - name: 노드 상태 출력
+      debug:
+        msg: "{{ nodes.stdout }}"

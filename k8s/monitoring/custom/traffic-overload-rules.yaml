@@ -1,0 +1,69 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: traffic-overload-rules
+  namespace: monitoring
+  labels:
+    release: monitoring-stack   # kube-prometheus-stack이 인식하는 라벨
+spec:
+  groups:
+    # ── 시나리오 1: 트래픽 과부하 ──────────────────────────────────────
+    - name: scenario1.traffic-overload
+      rules:
+
+        # HPA 트리거 임계값 도달 — pod CPU 70% 또는 Memory 80% 초과
+        - alert: HpaResourceHighUsage
+          expr: |
+            (
+              sum by(pod, container)(rate(container_cpu_usage_seconds_total{namespace="prod", container!=""}[2m]))
+              / sum by(pod, container)(kube_pod_container_resource_requests{namespace="prod", resource="cpu", container!=""})
+              * 100 > 70
+            )
+            or
+            (
+              sum by(pod, container)(container_memory_working_set_bytes{namespace="prod", container!=""})
+              / sum by(pod, container)(kube_pod_container_resource_requests{namespace="prod", resource="memory", container!=""})
+              * 100 > 80
+            )
+          for: 1m
+          labels:
+            severity: warning
+            scenario: traffic-overload
+          annotations:
+            summary: "HPA 트리거 임계값 도달 (CPU 70% / Memory 80%)"
+            description: "{{ $labels.pod }} CPU 또는 메모리가 HPA 스케일 아웃 임계값 초과"
+
+        # 노드 CPU 70% 초과 2분 지속
+        - alert: NodeCpuHighUsage
+          expr: (1 - avg by(instance)(rate(node_cpu_seconds_total{mode="idle"}[5m]))) * 100 > 70
+          for: 2m
+          labels:
+            severity: warning
+            scenario: traffic-overload
+          annotations:
+            summary: "{{ $labels.instance }} 노드 CPU 사용률 {{ $value | printf \"%.1f\" }}%"
+            description: "노드 CPU 사용률이 70%를 초과하여 2분 이상 지속"
+
+        # 버스트 트리거 — pod CPU 70% 초과 + HPA 최대 레플리카 동시 발생
+        - alert: BurstTrigger
+          expr: |
+            (
+              kube_horizontalpodautoscaler_status_current_replicas{namespace="prod"}
+              >= kube_horizontalpodautoscaler_spec_max_replicas{namespace="prod"}
+            )
+            and on(namespace)
+            (
+              max by(namespace)(
+                (
+                  sum by(namespace, pod)(rate(container_cpu_usage_seconds_total{namespace="prod", container!=""}[2m]))
+                  / sum by(namespace, pod)(kube_pod_container_resource_requests{namespace="prod", resource="cpu", container!=""})
+                ) * 100
+              ) > 70
+            )
+          for: 1m
+          labels:
+            severity: critical
+            scenario: traffic-overload
+          annotations:
+            summary: "트래픽 버스트 — CPU 과부하 + HPA 한계 동시 발생"
+            description: "{{ $labels.horizontalpodautoscaler }} HPA 최대 레플리카 도달과 pod CPU 70% 초과가 동시 감지됨. 즉각적인 조치 필요"

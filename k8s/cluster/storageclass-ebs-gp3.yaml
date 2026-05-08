@@ -1,0 +1,20 @@
+# ────────────────────────────────────────────────────────────
+# StorageClass — EBS gp3 (AWS 환경)
+# kubeadm 구성 후 EBS CSI Driver 설치 후 적용
+# kubectl apply -f storageclass-ebs-gp3.yaml
+# ────────────────────────────────────────────────────────────
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-gp3
+  annotations:
+    # 기본 StorageClass로 지정
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"                  # EBS 암호화 (보안)
+# WaitForFirstConsumer: 파드가 뜨는 AZ에 맞춰 EBS 생성
+# Immediate 사용 시 AZ 불일치 → 마운트 실패
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true

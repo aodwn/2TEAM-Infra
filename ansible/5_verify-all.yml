@@ -1,0 +1,208 @@
+---
+# ============================================================
+# 5_verify-all.yml
+# 전체 상태 확인 (언제든 실행 가능)
+# 실행: ansible-playbook -i inventory.ini 5_verify-all.yml
+# ============================================================
+
+# ── Primary 상태 확인 ──────────────────────────────────────
+- name: Primary 상태 확인
+  hosts: db_primary
+  become: yes
+
+  tasks:
+
+    - name: PostgreSQL 서비스 상태
+      shell: systemctl is-active postgresql
+      register: pg_status
+
+    - name: Primary 서비스 상태 출력
+      debug:
+        msg: "Primary PostgreSQL: {{ '실행 중' if pg_status.stdout == 'active' else ' 중지됨' }}"
+
+    - name: 복제 스트리밍 상태 확인
+      shell: sudo -u postgres psql -c "SELECT client_addr, state, sync_state FROM pg_stat_replication;"
+      register: rep_status
+
+    - name: 복제 상태 출력
+      debug:
+        msg: "{{ rep_status.stdout_lines }}"
+
+    - name: 복제 성공 여부
+      debug:
+        msg: "{{ ' 복제 정상 (streaming)' if 'streaming' in rep_status.stdout else ' 복제 이상 - 확인 필요' }}"
+
+    - name: DB + 유저 확인
+      shell: sudo -u postgres psql -c "\l" && sudo -u postgres psql -c "\du"
+      register: db_list
+
+    - name: DB 목록 출력
+      debug:
+        msg: "{{ db_list.stdout_lines }}"
+
+
+# ── Standby 상태 확인 ──────────────────────────────────────
+- name: Standby 상태 확인
+  hosts: db_standby
+  become: yes
+
+  tasks:
+
+    - name: PostgreSQL 서비스 상태
+      shell: systemctl is-active postgresql
+      register: pg_status
+
+    - name: Standby 서비스 상태 출력
+      debug:
+        msg: "Standby PostgreSQL: {{ ' 실행 중' if pg_status.stdout == 'active' else ' 중지됨' }}"
+
+    - name: 읽기 전용 모드 확인
+      shell: sudo -u postgres psql -c "SELECT pg_is_in_recovery();"
+      register: recovery
+
+    - name: 읽기 전용 상태 출력
+      debug:
+        msg: "{{ ' Standby 모드 정상 (읽기 전용)' if 't' in recovery.stdout else ' Standby 모드 아님 - 확인 필요' }}"
+
+
+# ── 앱서버 상태 확인 (레거시 VM 방식 — K8s 전환으로 비활성화) ─
+# Spring Boot가 VM이 아닌 K8s 파드로 실행되므로 아래 내용은 주석 처리
+# 참고용으로 유지
+#
+# - name: 앱서버 상태 확인
+#   hosts: app
+#   become: yes
+#   tasks:
+#
+#     - name: Spring Boot 서비스 상태
+#       shell: systemctl is-active springboot
+#       register: sb_status
+#       ignore_errors: yes
+#
+#     - name: Spring Boot 상태 출력
+#       debug:
+#         msg: "{{ inventory_hostname }} Spring Boot: {{ '실행 중' if sb_status.stdout == 'active' else '중지됨' }}"
+#
+#     - name: actuator health 확인
+#       shell: curl -s http://localhost:8080/actuator/health
+#       register: health
+#       ignore_errors: yes
+#
+#     - name: health 결과 출력
+#       debug:
+#         msg: "{{ inventory_hostname }} health: {{ health.stdout }}"
+ 
+ 
+# ── K8s 클러스터 노드 상태 확인 ────────────────────────────
+- name: K8s 클러스터 상태 확인
+  hosts: control_plane
+  become: no
+  tasks:
+ 
+    - name: 노드 상태 확인
+      command: kubectl get nodes -o wide
+      register: nodes
+ 
+    - name: 노드 상태 출력
+      debug:
+        msg: "{{ nodes.stdout_lines }}"
+ 
+    - name: 노드 전체 Ready 여부
+      debug:
+        msg: "{{ '모든 노드 Ready' if 'NotReady' not in nodes.stdout else '일부 노드 NotReady - 확인 필요' }}"
+ 
+ 
+# ── K8s 파드 상태 확인 (기존 앱서버 VM 검증 대체) ─────────────
+- name: K8s 파드 상태 확인
+  hosts: control_plane
+  become: no
+  tasks:
+ 
+    - name: prod 네임스페이스 파드 전체 상태
+      command: kubectl get pods -n prod -o wide
+      register: pods
+ 
+    - name: 파드 상태 출력
+      debug:
+        msg: "{{ pods.stdout_lines }}"
+ 
+    - name: 파드 전체 Running 여부
+      debug:
+        msg: "{{ '모든 파드 Running' if 'Pending' not in pods.stdout and 'Error' not in pods.stdout and 'CrashLoopBackOff' not in pods.stdout else '일부 파드 이상 - 확인 필요' }}"
+ 
+    - name: backend actuator health 확인
+      shell: |
+        POD=$(kubectl get pod -n prod -l app=backend \
+          -o jsonpath='{.items[0].metadata.name}')
+        kubectl exec -n prod $POD -- \
+          curl -s http://localhost:8080/actuator/health
+      register: be_health
+      ignore_errors: yes
+ 
+    - name: backend health 결과 출력
+      debug:
+        msg: "backend health: {{ be_health.stdout }}"
+ 
+    - name: frontend 응답 확인
+      shell: |
+        POD=$(kubectl get pod -n prod -l app=frontend \
+          -o jsonpath='{.items[0].metadata.name}')
+        kubectl exec -n prod $POD -- \
+          curl -s -o /dev/null -w "%{http_code}" http://localhost:80
+      register: fe_health
+      ignore_errors: yes
+ 
+    - name: frontend HTTP 상태코드 출력
+      debug:
+        msg: "frontend HTTP 상태코드: {{ fe_health.stdout }}"
+ 
+    - name: HPA 상태 확인
+      command: kubectl get hpa -n prod
+      register: hpa
+ 
+    - name: HPA 상태 출력
+      debug:
+        msg: "{{ hpa.stdout_lines }}"
+ 
+    - name: ConfigMap DB_HOST 확인
+      command: kubectl get configmap app-config -n prod -o yaml
+      register: cm
+ 
+    - name: ConfigMap 출력
+      debug:
+        msg: "{{ cm.stdout_lines }}"
+ 
+ 
+# ── Harbor + NFS 상태 확인 ─────────────────────────────────
+- name: Harbor + NFS 상태 확인
+  hosts: harbor_nfs
+  become: yes
+  tasks:
+ 
+    - name: Harbor 컨테이너 상태
+      shell: docker ps --filter "name=harbor" --format "table {{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Status{{ '}}' }}"
+      register: harbor_status
+ 
+    - name: Harbor 상태 출력
+      debug:
+        msg: "{{ harbor_status.stdout_lines }}"
+ 
+    - name: Harbor API 응답 확인
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/ping"
+        status_code: 200
+        validate_certs: no
+      register: harbor_ping
+      ignore_errors: yes
+ 
+    - name: Harbor API 결과 출력
+      debug:
+        msg: "Harbor API: {{ '정상' if harbor_ping.status == 200 else '이상 - 확인 필요' }}"
+ 
+    - name: NFS 서비스 상태
+      shell: systemctl is-active nfs-kernel-server
+      register: nfs_status
+ 
+    - name: NFS 상태 출력
+      debug:
+        msg: "NFS: {{ '실행 중' if nfs_status.stdout == 'active' else '중지됨' }}"

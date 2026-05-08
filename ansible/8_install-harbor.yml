@@ -1,0 +1,247 @@
+- hosts: harbor_nfs
+  become: yes
+
+  tasks:
+    - name: Docker 저장소 추가
+      shell: |
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+        chmod a+r /etc/apt/keyrings/docker.asc
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
+          https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+          > /etc/apt/sources.list.d/docker.list
+        apt-get update -y
+      args:
+        creates: /etc/apt/keyrings/docker.asc
+
+    - name: Docker + Docker Compose 설치
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+
+    - name: Docker 서비스 시작
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Harbor 설치 디렉토리 생성
+      file:
+        path: "{{ harbor_install_path }}"
+        state: directory
+
+    - name: Harbor 인증서 디렉토리 생성
+      file:
+        path: "{{ harbor_cert_path }}"
+        state: directory
+        mode: "0755"
+
+    - name: Harbor 자체 서명 인증서 생성
+      shell: |
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+          -keyout {{ harbor_cert_path }}/harbor.key \
+          -out {{ harbor_cert_path }}/harbor.crt \
+          -subj "/CN={{ harbor_ip }}/O=Harbor/C=KR" \
+          -addext "subjectAltName=IP:{{ harbor_ip }}"
+      args:
+        creates: "{{ harbor_cert_path }}/harbor.crt"
+
+    - name: Harbor 데이터 디렉토리 생성
+      file:
+        path: "{{ harbor_data_volume }}"
+        state: directory
+
+    - name: Harbor 오프라인 패키지 다운로드 (NAT 필요)
+      get_url:
+        url: "https://github.com/goharbor/harbor/releases/download/{{ harbor_version }}/harbor-offline-installer-{{ harbor_version }}.tgz"
+        dest: /tmp/harbor.tgz
+        timeout: 600
+
+    - name: Harbor 압축 해제
+      unarchive:
+        src: /tmp/harbor.tgz
+        dest: "{{ harbor_install_path }}"
+        remote_src: yes
+        extra_opts: ["--strip-components=1"]
+
+    - name: harbor.yml 배포
+      template:
+        src: templates/harbor.yml.j2
+        dest: "{{ harbor_install_path }}/harbor.yml"
+
+    - name: daemon.json 배포
+      template:
+        src: templates/daemon.json.j2
+        dest: /etc/docker/daemon.json
+
+    - name: Docker 재시작
+      systemd:
+        name: docker
+        state: restarted
+
+    - name: Harbor 실행 여부 확인
+      command: docker ps --filter "name=harbor-core" -q
+      register: harbor_running
+      changed_when: false
+
+    - name: Harbor 설치 실행
+      command: ./install.sh
+      args:
+        chdir: "{{ harbor_install_path }}"
+      register: install_result
+      when: harbor_running.stdout == ""
+
+    - name: 설치 결과 출력
+      debug:
+        msg: "{{ install_result.stdout_lines }}"
+      when: install_result is not skipped
+
+    - name: Harbor 동작 확인
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/ping"
+        status_code: 200
+        validate_certs: false
+      register: harbor_ping
+      retries: 5
+      delay: 10
+      until: harbor_ping.status == 200
+
+    - name: 완료
+      debug:
+        msg: "Harbor 정상 기동 완료 - http://{{ harbor_ip }}"
+
+    - name: Harbor nts-dr 프로젝트 생성
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/projects"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          project_name: "nts-dr"
+          public: false
+        status_code: [201, 409]
+        validate_certs: false
+
+    - name: Harbor library 프로젝트 생성
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/projects"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          project_name: "library"
+          public: true
+        status_code: [201, 409]
+        validate_certs: false
+
+    # ── ECR Registry Endpoint 등록 ────────────────────────────────────
+    - name: 기존 ECR Registry Endpoint 조회
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/registries?name={{ harbor_ecr_registry_name }}"
+        method: GET
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        validate_certs: false
+        status_code: 200
+      register: existing_registries
+
+    - name: ECR Registry Endpoint 신규 등록 (없을 때)
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/registries"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          name: "{{ harbor_ecr_registry_name }}"
+          type: "aws-ecr"
+          url: "{{ harbor_ecr_registry_url }}"
+          credential:
+            type: "basic"
+            access_key: "{{ harbor_ecr_access_key }}"
+            access_secret: "{{ harbor_ecr_secret_key }}"
+          insecure: false
+        status_code: 201
+        validate_certs: false
+      when: existing_registries.json | length == 0
+      register: registry_create_result
+
+    - name: ECR Registry 자격증명 업데이트 (IAM Key 갱신 시)
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/registries/{{ existing_registries.json[0].id }}"
+        method: PUT
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          name: "{{ harbor_ecr_registry_name }}"
+          type: "aws-ecr"
+          url: "{{ harbor_ecr_registry_url }}"
+          credential:
+            type: "basic"
+            access_key: "{{ harbor_ecr_access_key }}"
+            access_secret: "{{ harbor_ecr_secret_key }}"
+          insecure: false
+        status_code: 200
+        validate_certs: false
+      when: existing_registries.json | length > 0
+
+    - name: ECR Registry ID 확정
+      set_fact:
+        ecr_registry_id: >-
+          {{ registry_create_result.json.id
+             if existing_registries.json | length == 0
+             else existing_registries.json[0].id }}
+
+    # ── ECR Replication Policy 생성 ───────────────────────────────────
+    - name: 기존 Replication Policy 조회
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/replication/policies?name={{ harbor_ecr_replication_policy_name }}"
+        method: GET
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        validate_certs: false
+        status_code: 200
+      register: existing_policies
+
+    - name: ECR Replication Policy 생성 (없을 때)
+      uri:
+        url: "https://{{ harbor_ip }}/api/v2.0/replication/policies"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          name: "{{ harbor_ecr_replication_policy_name }}"
+          dest_registry:
+            id: "{{ ecr_registry_id | int }}"
+          dest_namespace: "{{ harbor_ecr_dest_namespace }}"
+          filters:
+            - type: "name"
+              value: "nts-dr/**"
+          trigger:
+            type: "event_based"
+          enabled: true
+          deletion: false
+          override: true
+        status_code: 201
+        validate_certs: false
+      when: existing_policies.json | length == 0
+
+    - name: Harbor ECR 연동 완료
+      debug:
+        msg: "ECR Registry: {{ harbor_ecr_registry_name }} / Replication Policy: {{ harbor_ecr_replication_policy_name }} 설정 완료"

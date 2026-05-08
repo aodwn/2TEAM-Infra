@@ -1,0 +1,209 @@
+# ==============================================================================
+# 15_setup-eks-karpenter.yml
+# 목적: 서울 EKS 클러스터에 Karpenter 설치 및 NodePool/EC2NodeClass 적용
+#
+# 포함 작업:
+#   1. Karpenter Node IAM Role 이름 AWS CLI로 동적 조회
+#   2. EC2NodeClass yaml 렌더링 (IAM Role 이름 주입)
+#   3. Karpenter Helm 설치 (oci://public.ecr.aws/karpenter/karpenter)
+#   4. EC2NodeClass / NodePool 적용 및 Ready 확인
+#
+# 실행 대상: automation-01 (cloud-cluster kubeconfig + AWS CLI 접근 가능)
+# 선행 조건:
+#   - terraform/cloud (3-compute) apply 완료
+#   - automation-01에 cloud-cluster kubeconfig 등록 완료
+#   - all.yml의 eks_cluster_name, karpenter_version 설정
+#
+# 실행:
+#   ansible-playbook -i inventory/hosts.ini 15_setup-eks-karpenter.yml
+# ==============================================================================
+
+- hosts: automation
+  become: no
+  vars:
+    repo_dir: "/home/ubuntu/2TEAM-Infra"
+    eks_context: "cloud-cluster"
+    karpenter_namespace: "karpenter"
+
+  tasks:
+
+    # ── 1. Karpenter Node IAM Role 이름 동적 조회 ────────────────────
+    # terraform destroy → apply 시 Role 이름이 재생성되므로 매번 조회
+    - name: Karpenter Node IAM Role 이름 조회
+      command: >
+        aws iam list-roles
+        --query "Roles[?starts_with(RoleName, 'Karpenter-{{ eks_cluster_name }}')].RoleName | [0]"
+        --output text
+        --region ap-northeast-2
+      register: karpenter_role_query
+      changed_when: false
+
+    - name: karpenter_node_role 설정
+      set_fact:
+        karpenter_node_role: "{{ karpenter_role_query.stdout | trim }}"
+
+    - name: Karpenter Node Role 확인
+      debug:
+        msg: "karpenter_node_role: {{ karpenter_node_role }}"
+
+    - name: Karpenter Node Role 미조회 시 중단
+      fail:
+        msg: "Karpenter Node IAM Role을 찾을 수 없습니다. terraform apply (3-compute) 완료 여부를 확인하세요."
+      when: karpenter_node_role == "" or karpenter_node_role == "None"
+
+    # ── 2. EC2NodeClass yaml 렌더링 (IAM Role 이름 주입) ─────────────
+    - name: EC2NodeClass yaml 렌더링
+      template:
+        src: ec2nodeclass.yaml.j2
+        dest: /tmp/ec2nodeclass.yaml
+        mode: '0644'
+
+    # ── 3. karpenter / prod 네임스페이스 생성 ────────────────────────
+    - name: karpenter 네임스페이스 생성
+      shell: >
+        kubectl create namespace {{ karpenter_namespace }}
+        --context {{ eks_context }}
+        --dry-run=client -o yaml | kubectl apply -f - --context {{ eks_context }}
+
+    - name: prod 네임스페이스 생성
+      shell: >
+        kubectl create namespace prod
+        --context {{ eks_context }}
+        --dry-run=client -o yaml | kubectl apply -f - --context {{ eks_context }}
+
+    # ── 4. EKS app-secret 생성 (RDS 접속 정보) ───────────────────
+    # burst 시점이 아닌 초기 구성 시점에 미리 생성
+    # RDS 패스워드는 Secrets Manager에서 런타임 조회 (평문 하드코딩 금지)
+    - name: RDS Secret ARN 조회
+      command: >
+        aws rds describe-db-instances
+        --db-instance-identifier seoul-dr-replica
+        --region ap-northeast-2
+        --query 'DBInstances[0].MasterUserSecret.SecretArn'
+        --output text
+      register: rds_secret_arn
+      changed_when: false
+
+    - name: RDS 패스워드 조회 (Secrets Manager)
+      command: >
+        aws secretsmanager get-secret-value
+        --secret-id {{ rds_secret_arn.stdout | trim }}
+        --region ap-northeast-2
+        --query SecretString
+        --output text
+      register: rds_secret_raw
+      changed_when: false
+      no_log: true
+
+    - name: RDS 패스워드 파싱
+      set_fact:
+        rds_db_password: "{{ (rds_secret_raw.stdout | from_json).password }}"
+      no_log: true
+
+    - name: EKS app-secret 생성 / 업데이트
+      shell: >
+        kubectl create secret generic app-secret
+        -n prod
+        --from-literal=DB_USERNAME=hometax
+        --from-literal=DB_PASSWORD='{{ rds_db_password }}'
+        --context {{ eks_context }}
+        --dry-run=client -o yaml | kubectl apply -f - --context {{ eks_context }}
+      no_log: true
+
+    - name: app-secret 생성 완료
+      debug:
+        msg: "app-secret 생성 완료 (DB_USERNAME: hometax)"
+
+    # ── 5. Karpenter Helm 릴리스 존재 확인 ───────────────────────────
+    - name: Karpenter Helm 릴리스 존재 확인
+      command: helm status karpenter -n {{ karpenter_namespace }} --kube-context {{ eks_context }}
+      register: karpenter_status
+      failed_when: false
+      changed_when: false
+
+    # ── 6. Karpenter Helm 설치 / 업그레이드 ──────────────────────────
+    # Pod Identity 방식 사용 (Terraform이 연결 완료) — IRSA 어노테이션 불필요
+    - name: Karpenter Helm 설치
+      command: >
+        helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter
+        --version {{ karpenter_version }}
+        --namespace {{ karpenter_namespace }}
+        --kube-context {{ eks_context }}
+        --set settings.clusterName={{ eks_cluster_name }}
+        --set controller.resources.requests.cpu=1
+        --set controller.resources.requests.memory=1Gi
+        --set controller.resources.limits.cpu=1
+        --set controller.resources.limits.memory=1Gi
+        --wait
+        --timeout 5m
+      register: karpenter_install_result
+
+    - name: Karpenter 설치 결과 출력
+      debug:
+        msg: "{{ karpenter_install_result.stdout_lines }}"
+
+    # ── 7. Karpenter 파드 Ready 대기 ─────────────────────────────────
+    - name: Karpenter 파드 Ready 확인
+      command: >
+        kubectl rollout status deployment/karpenter
+        -n {{ karpenter_namespace }}
+        --context {{ eks_context }}
+        --timeout=120s
+      register: karpenter_ready
+
+    - name: Karpenter Ready 결과 출력
+      debug:
+        msg: "{{ karpenter_ready.stdout }}"
+
+    # ── 8. EC2NodeClass 적용 ──────────────────────────────────────────
+    - name: EC2NodeClass 적용
+      command: kubectl apply -f /tmp/ec2nodeclass.yaml --context {{ eks_context }}
+      register: ec2nodeclass_result
+
+    - name: EC2NodeClass 결과 출력
+      debug:
+        msg: "{{ ec2nodeclass_result.stdout }}"
+
+    # ── 9. NodePool 적용 ──────────────────────────────────────────────
+    - name: NodePool 적용
+      command: kubectl apply -f {{ repo_dir }}/k8s/karpenter/nodepool.yaml --context {{ eks_context }}
+      register: nodepool_result
+
+    - name: NodePool 결과 출력
+      debug:
+        msg: "{{ nodepool_result.stdout }}"
+
+    # ── 10. EC2NodeClass / NodePool Ready 확인 ───────────────────────
+    - name: EC2NodeClass Ready 확인
+      command: >
+        kubectl get ec2nodeclass default
+        --context {{ eks_context }}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+      register: ec2nodeclass_ready
+      retries: 10
+      delay: 10
+      until: ec2nodeclass_ready.stdout == "True"
+
+    - name: NodePool Ready 확인
+      command: >
+        kubectl get nodepool default
+        --context {{ eks_context }}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+      register: nodepool_ready
+      retries: 10
+      delay: 10
+      until: nodepool_ready.stdout == "True"
+
+    # ── 11. 최종 상태 출력 ───────────────────────────────────────────
+    - name: Karpenter 설정 완료
+      debug:
+        msg:
+          - "================================================"
+          - " Karpenter 설치 및 설정 완료"
+          - "  버전:         {{ karpenter_version }}"
+          - "  클러스터:     {{ eks_cluster_name }}"
+          - "  Node Role:   {{ karpenter_node_role }}"
+          - "  EC2NodeClass: default READY"
+          - "  NodePool:     default READY"
+          - "  이제 burst.sh 실행 가능합니다"
+          - "================================================"

@@ -1,0 +1,198 @@
+# ────────────────────────────────────────────────────────────
+# Deployment — frontend (React + nginx:alpine)
+# 도쿄 온프레미스 기준 / Harbor 이미지 / NFS 마운트
+# kubectl apply -f deployments.yaml
+# ────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: prod
+  labels:
+    app: frontend
+    version: "1.0"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: frontend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1         # 배포 중 최대 3개 (replicas+1)
+      maxUnavailable: 0   # 배포 중 다운타임 0
+  template:
+    metadata:
+      labels:
+        app: frontend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: "/health"
+    spec:
+      # Harbor 프라이빗 레지스트리 인증
+      # kubectl create secret docker-registry harbor-secret \
+      #   --docker-server=<Harbor-IP> \
+      #   --docker-username=admin \
+      #   --docker-password=<Harbor-PW> \
+      #   -n prod
+      imagePullSecrets:
+      - name: harbor-secret
+      containers:
+      - name: frontend
+        # TODO: Harbor IP 채울 것
+        # 형식: <Harbor-IP>/nts-dr/frontend:YYYYMMDD-githash
+        image: "10.0.40.111/nts-dr/frontend:20260403-57e79ac-v4"
+        ports:
+        - containerPort: 3000
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 15
+          periodSeconds: 10
+          failureThreshold: 3
+          timeoutSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          failureThreshold: 3
+          timeoutSeconds: 3
+        # NFS 마운트 — 정적 파일 공유용
+        volumeMounts:
+        - name: nfs-static
+          mountPath: /usr/share/nginx/html/static
+      volumes:
+      - name: nfs-static
+        nfs:
+          # TODO: NFS 서버 IP 채울 것 (Harbor와 같은 서버)
+          server: "10.0.40.111"
+          path: /data/static
+      topologySpreadConstraints:
+      - maxSkew: 2
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: frontend
+---
+# ────────────────────────────────────────────────────────────
+# Deployment — backend (Spring Boot)
+# 도쿄 온프레미스 기준 / Harbor 이미지 / NFS 마운트
+# ────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: prod
+  labels:
+    app: backend
+    version: "1.0"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/actuator/prometheus"
+        prometheus.io/port: "8080"
+    spec:
+      imagePullSecrets:
+      - name: harbor-secret
+      containers:
+      - name: backend
+        # TODO: Harbor IP 채울 것
+        # 형식: <Harbor-IP>/nts-dr/backend:YYYYMMDD-githash
+        image: "10.0.40.111/nts-dr/backend:<IMAGE-TAG>"
+        ports:
+        - containerPort: 8080
+        env:
+        - name: DB_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: app-config
+              key: DB_HOST
+        - name: DB_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: app-config
+              key: DB_PORT
+        - name: DB_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: app-config
+              key: DB_NAME
+        - name: DB_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: app-secret
+              key: DB_USERNAME
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: app-secret
+              key: DB_PASSWORD
+        - name: SPRING_PROFILES_ACTIVE
+          value: "production"
+        resources:
+          requests:
+            cpu: "200m"
+            memory: "512Mi"
+          limits:
+            cpu: "1000m"
+            memory: "1Gi"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: 8080
+          initialDelaySeconds: 60
+          periodSeconds: 15
+          failureThreshold: 3
+          timeoutSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: 8080
+          initialDelaySeconds: 40
+          periodSeconds: 10
+          # Failover 중 일시 DB 연결 실패 허용
+          failureThreshold: 5
+          timeoutSeconds: 5
+        # NFS 마운트 — 파일 업로드 저장 경로
+        # 웹쉘 시나리오 시연용 파일 업로드 API 연동
+        volumeMounts:
+        - name: nfs-uploads
+          mountPath: /app/uploads
+      volumes:
+      - name: nfs-uploads
+        nfs:
+          # TODO: NFS 서버 IP 채울 것 (Harbor와 같은 서버 t3.medium)
+          server: "10.0.40.111"
+          path: /data/uploads
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: backend

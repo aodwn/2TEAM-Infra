@@ -1,0 +1,51 @@
+namespace: prod
+
+imagePullSecret: harbor-secret
+
+# ── NFS ─────────────────────────────────────────
+nfs:
+  enabled: true
+  server: "10.0.40.253"
+  staticPath: /data/static
+  uploadsPath: /data/uploads
+
+# ── DB ──────────────────────────────────────────
+db:
+  host: "10.0.20.233"
+  cidr: "10.0.20.233/32"
+  port: "5432"
+  name: "hometax_db"
+
+# ── Ingress ──────────────────────────────────────
+ingress:
+  appHost: "core-flow.site"
+  adminHost: "admin.example.com"
+  adminCidr: "172.16.0.0/16"
+
+# ── Vault ────────────────────────────────────────
+vault:
+  enabled: false
+
+# ── Frontend ─────────────────────────────────────
+frontend:
+  replicas: 2
+  maxReplicas: 6
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+# ── Backend ──────────────────────────────────────
+backend:
+  replicas: 2
+  maxReplicas: 6
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "768Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"

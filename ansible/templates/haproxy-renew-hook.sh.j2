@@ -1,0 +1,26 @@
+#!/bin/bash
+# ============================================================================
+# Let's Encrypt 갱신 후 HAProxy PEM 재생성 + reload
+# 배치 경로: /etc/letsencrypt/renewal-hooks/deploy/haproxy.sh
+# 실행 시점: certbot renew 성공 시 자동 호출
+# 자동 생성: ansible/13_install-haproxy.yml (templates/haproxy-renew-hook.sh.j2)
+# ============================================================================
+set -euo pipefail
+
+DOMAIN="{{ domain }}"
+LE_DIR="/etc/letsencrypt/live/${DOMAIN}"
+PEM_FILE="{{ haproxy_cert_path }}"
+
+# fullchain + privkey를 결합해 HAProxy용 단일 PEM 생성
+cat "${LE_DIR}/fullchain.pem" "${LE_DIR}/privkey.pem" > "${PEM_FILE}"
+chmod 600 "${PEM_FILE}"
+chown root:root "${PEM_FILE}"
+
+# HAProxy 설정 유효성 검사 후 reload
+if haproxy -c -f /etc/haproxy/haproxy.cfg; then
+    systemctl reload haproxy
+    logger -t le-haproxy-hook "Certificate renewed for ${DOMAIN}, HAProxy reloaded."
+else
+    logger -t le-haproxy-hook "HAProxy config invalid after cert renewal for ${DOMAIN}, reload skipped."
+    exit 1
+fi

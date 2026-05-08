@@ -1,0 +1,10 @@
+# ── image-tags.yaml ──────────────────────────────
+# 이 파일은 CI(GitHub Actions)가 자동으로 관리합니다.
+# 직접 수정하지 마세요. Ansible은 이 파일을 건드리지 않습니다.
+frontend:
+  image:
+    tag: "4c792a32de5c08b8d9324efc37d9608dcff765af"
+
+backend:
+  image:
+    tag: "6f50d78954f3ea5f9876a3f7baa708735232dcf2"

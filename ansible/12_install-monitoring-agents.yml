@@ -1,0 +1,195 @@
+---
+# ==============================================================================
+# ansible/12_install-monitoring-agents.yml
+# ==============================================================================
+# 목적: 외부 인프라(DB, Proxy, Bastion, Storage) VM에 모니터링 에이전트를 자동 설치합니다.
+# 역할:
+#   1. Node Exporter: 각 VM의 CPU, 메모리, 디스크, 네트워크 메트릭(숫자 데이터)을 수집하여 Prometheus로 전송 대기합니다.
+#   2. Promtail: 각 VM의 시스템 로그 및 애플리케이션(HAProxy, PostgreSQL 등) 로그를 수집하여 K8s 내부에 있는 Loki 서버로 전송합니다.
+# ==============================================================================
+
+- name: Install Monitoring Agents (Node Exporter & Promtail)
+  # [대상] K8s 클러스터 외부 VM 전용 (db, proxy, bastion, storage)
+  # K8s 노드(app-01, app-02, monitoring-01, cp-01)는 제외
+  #   → kube-prometheus-stack DaemonSet이 해당 노드의 Node Exporter를 담당 (14_deploy-monitoring-stack.yml)
+  #   → 이 플레이북을 K8s 노드 그룹에 추가하면 Node Exporter 이중 실행 발생
+  hosts: db, proxy, bastion, storage
+  become: true # 루트(root) 권한으로 실행 (sudo)
+  
+  vars:
+    # 설치할 에이전트들의 버전 정보 (환경에 맞춰 업데이트 가능)
+    node_exporter_version: "1.6.1"
+    promtail_version: "2.9.2"
+    
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # 공통 사전 작업: 전용 시스템 사용자 및 그룹 생성
+    # 보안을 위해 root가 아닌 전용 계정(prometheus)으로 데몬을 실행하도록 합니다.
+    # -------------------------------------------------------------------------
+    - name: Create group for monitoring agents
+      group:
+        name: prometheus
+        state: present
+
+    - name: Create user for monitoring agents
+      user:
+        name: prometheus
+        group: prometheus
+        system: true # 시스템 계정으로 생성 (로그인 불가 목적)
+        shell: "/usr/sbin/nologin" # 쉘 접속 차단
+
+    # -------------------------------------------------------------------------
+    # Node Exporter 설치 섹션 (메트릭 수집기)
+    # -------------------------------------------------------------------------
+    - name: Download Node Exporter (automation 노드에서 다운로드)
+      get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+        dest: "/tmp/node_exporter.tar.gz"
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Copy Node Exporter to target
+      copy:
+        src: "/tmp/node_exporter.tar.gz"
+        dest: "/tmp/node_exporter.tar.gz"
+
+    - name: Extract Node Exporter
+      unarchive:
+        src: "/tmp/node_exporter.tar.gz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Install Node Exporter binary
+      copy:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+        dest: "/usr/local/bin/node_exporter"
+        mode: '0755'
+        remote_src: yes
+
+    - name: Configure Node Exporter systemd service
+      template:
+        src: "node_exporter.service.j2"
+        dest: "/etc/systemd/system/node_exporter.service"
+
+    - name: Enable and start Node Exporter
+      systemd:
+        name: node_exporter
+        enabled: yes # 부팅 시 자동 시작 설정
+        state: restarted
+        daemon_reload: yes # systemd 데몬 재시작하여 새 서비스 파일 인식
+
+    # -------------------------------------------------------------------------
+    # Promtail 설치 섹션 (로그 수집기)
+    # -------------------------------------------------------------------------
+    - name: Download Promtail (automation 노드에서 다운로드)
+      get_url:
+        url: "https://github.com/grafana/loki/releases/download/v{{ promtail_version }}/promtail-linux-amd64.zip"
+        dest: "/tmp/promtail.zip"
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Extract Promtail on automation node
+      unarchive:
+        src: "/tmp/promtail.zip"
+        dest: "/tmp/"
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Install Promtail binary
+      copy:
+        src: "/tmp/promtail-linux-amd64"
+        dest: "/usr/local/bin/promtail-linux-amd64"
+        mode: '0755'
+
+    - name: Create Promtail config directory
+      file:
+        path: "/etc/promtail"
+        state: directory
+        mode: '0755'
+
+    - name: Configure Promtail
+      template:
+        src: "promtail-config.yml.j2"
+        dest: "/etc/promtail/config.yml"
+
+    - name: Configure Promtail systemd service
+      template:
+        src: "promtail.service.j2"
+        dest: "/etc/systemd/system/promtail.service"
+
+    # 중요: Promtail 데몬이 /var/log 디렉토리 하위의 시스템 로그(syslog, auth.log 등)를
+    # 읽을 수 있도록 prometheus 사용자에게 adm(admin) 그룹 권한을 추가합니다.
+    - name: Add prometheus user to adm group to read system logs
+      user:
+        name: prometheus
+        groups: adm
+        append: yes
+
+    - name: Enable and start Promtail
+      systemd:
+        name: promtail
+        enabled: yes
+        state: restarted
+        daemon_reload: yes
+
+# ==============================================================================
+# PostgreSQL Exporter 설치 (DB 노드 전용)
+# 목적: PostgreSQL 커넥션 수, 레플리케이션 지연, 쿼리 성능 등 DB 메트릭을 수집하여
+#       Prometheus가 9187 포트로 스크레이핑할 수 있도록 합니다.
+# ==============================================================================
+- name: Install PostgreSQL Exporter
+  hosts: db
+  become: true
+
+  vars:
+    pg_exporter_version: "0.15.0"
+
+  tasks:
+    - name: Create prometheus user (if not exists)
+      user:
+        name: prometheus
+        system: true
+        shell: "/usr/sbin/nologin"
+        create_home: false
+
+    - name: Download postgres_exporter (automation 노드에서 다운로드)
+      get_url:
+        url: "https://github.com/prometheus-community/postgres_exporter/releases/download/v{{ pg_exporter_version }}/postgres_exporter-{{ pg_exporter_version }}.linux-amd64.tar.gz"
+        dest: /tmp/postgres_exporter.tar.gz
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Copy postgres_exporter to target
+      copy:
+        src: /tmp/postgres_exporter.tar.gz
+        dest: /tmp/postgres_exporter.tar.gz
+
+    - name: Extract postgres_exporter
+      unarchive:
+        src: /tmp/postgres_exporter.tar.gz
+        dest: /tmp/
+        remote_src: yes
+
+    - name: Install postgres_exporter binary
+      copy:
+        src: "/tmp/postgres_exporter-{{ pg_exporter_version }}.linux-amd64/postgres_exporter"
+        dest: /usr/local/bin/postgres_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Configure postgres_exporter systemd service
+      template:
+        src: postgres_exporter.service.j2
+        dest: /etc/systemd/system/postgres_exporter.service
+
+    - name: Enable and start postgres_exporter
+      systemd:
+        name: postgres_exporter
+        enabled: yes
+        state: restarted
+        daemon_reload: yes

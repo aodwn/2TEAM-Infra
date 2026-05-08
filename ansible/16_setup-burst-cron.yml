@@ -1,0 +1,49 @@
+# ==============================================================================
+# 16_setup-burst-cron.yml
+# 목적: automation-01에 burst.sh 크론 등록 (5분 간격 HPA 상태 자동 확인)
+#
+# 동작:
+#   - 매 5분마다 burst.sh --force 실행
+#   - burst.sh 내부 상태체크로 이미 Burst 활성 시 즉시 종료 (중복 실행 없음)
+#   - 로그: /home/ubuntu/2TEAM-Infra/burst-log.txt
+#
+# 실행:
+#   ansible-playbook -i inventory/hosts.ini 16_setup-burst-cron.yml
+#
+# 크론 제거:
+#   ansible-playbook -i inventory/hosts.ini 16_setup-burst-cron.yml -e "cron_state=absent"
+# ==============================================================================
+
+- hosts: automation
+  become: no
+
+  vars:
+    cron_state: present
+    repo_dir: "/home/ubuntu/2TEAM-Infra"
+    burst_log: "{{ repo_dir }}/burst-log.txt"
+
+  tasks:
+
+    - name: burst.sh 실행 권한 확인
+      file:
+        path: "{{ repo_dir }}/k8s/scripts/burst.sh"
+        mode: "0755"
+
+    - name: burst.sh 크론 등록 (5분 간격)
+      cron:
+        name: "burst-hpa-check"
+        minute: "*/5"
+        job: >-
+          cd {{ repo_dir }} &&
+          ./k8s/scripts/burst.sh --force >> {{ burst_log }} 2>&1
+        user: ubuntu
+        state: "{{ cron_state }}"
+
+    - name: 크론 등록 결과 출력
+      debug:
+        msg:
+          - "burst.sh 크론 {{ cron_state }}"
+          - "스케줄: 매 5분 (*/5 * * * *)"
+          - "로그: {{ burst_log }}"
+          - "제거: ansible-playbook ... -e 'cron_state=absent'"
+      when: cron_state == "present"

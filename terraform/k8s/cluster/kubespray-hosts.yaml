@@ -1,0 +1,53 @@
+all:
+  hosts:
+    master:
+      # automation 인스턴스 = K8s Control Plane
+      # Ansible + Kubespray 실행 서버이자 K8s API 서버
+      ansible_host: 10.0.50.136
+      ip: 10.0.50.136
+      access_ip: 10.0.50.136
+      ansible_user: ubuntu
+    worker1:
+      # app[0] 인스턴스 = K8s Worker Node 1 (AZ-a)
+      # frontend / backend 파드가 스케줄링되는 노드
+      ansible_host: 10.0.10.225
+      ip: 10.0.10.225
+      access_ip: 10.0.10.225
+      ansible_user: ubuntu
+    worker2:
+      # app[1] 인스턴스 = K8s Worker Node 2 (AZ-c)
+      # topologySpreadConstraints maxSkew:2 로 파드 분산 배치
+      ansible_host: 10.0.11.27
+      ip: 10.0.11.27
+      access_ip: 10.0.11.27
+      ansible_user: ubuntu
+    monitoring:
+      # monitoring 인스턴스 = K8s Worker Node (모니터링 전용)
+      # Prometheus / Grafana / Loki 파드 전용 노드
+      # NoSchedule taint로 일반 파드 스케줄링 차단
+      ansible_host: 10.0.50.117
+      ip: 10.0.50.117
+      access_ip: 10.0.50.117
+      ansible_user: ubuntu
+      node_labels:
+        node-role.kubernetes.io/monitoring: "true"
+      node_taints:
+        - "dedicated=monitoring:NoSchedule"
+  children:
+    kube_control_plane:
+      hosts:
+        master:
+    kube_node:
+      hosts:
+        worker1:
+        worker2:
+        monitoring:
+    etcd:
+      hosts:
+        master:
+    k8s_cluster:
+      children:
+        kube_control_plane:
+        kube_node:
+    calico_rr:
+      hosts: {}

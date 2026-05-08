@@ -1,0 +1,24 @@
+nfs:
+  enabled: false
+
+imagePullSecret: ""
+
+db:
+  host: "seoul-dr-replica.c5i2m0uesxde.ap-northeast-2.rds.amazonaws.com"
+  cidr: "172.20.0.0/16"
+
+ingress:
+  appHost: "core-flow.site"
+  adminHost: "core-flow.site"
+
+frontend:
+  replicas: 1
+  maxReplicas: 6
+  image:
+    repository: "867344474265.dkr.ecr.ap-northeast-2.amazonaws.com/nts-dr/frontend"
+
+backend:
+  replicas: 1
+  maxReplicas: 6
+  image:
+    repository: "867344474265.dkr.ecr.ap-northeast-2.amazonaws.com/nts-dr/backend"

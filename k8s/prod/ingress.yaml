@@ -1,0 +1,63 @@
+# ────────────────────────────────────────────────────────────
+# Ingress — nginx-ingress
+# 일반 사용자 / 관리자 페이지 분리
+# kubectl apply -f ingress.yaml
+# ────────────────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-ingress
+  namespace: prod
+  annotations:
+    # HAProxy가 앞단에서 TLS 종단 + 80→443 리다이렉트를 처리하므로 끔
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    # 타임아웃 설정 (Spring Boot 기동 느림 고려)
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: "core-flow.site"
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: hometax-be
+            port:
+              number: 8080
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: frontend-svc
+            port:
+              number: 80
+---
+# ── 관리자 페이지 (별도 Ingress — IP 제한 적용) ──
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: admin-ingress
+  namespace: prod
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # TODO: Client VPN IP 대역 받아서 채울 것
+    # Client VPN IP 대역만 허용 (보안)
+    nginx.ingress.kubernetes.io/whitelist-source-range: "172.16.0.0/16"
+spec:
+  rules:
+  # TODO: 관리자 도메인으로 변경
+  - host: "admin.example.com"
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: hometax-be
+            port:
+              number: 8080

@@ -1,0 +1,57 @@
+namespace: prod
+
+imagePullSecret: harbor-secret
+
+# ── NFS ─────────────────────────────────────────
+nfs:
+  enabled: true
+  server: "{{ harbor_ip }}"
+  staticPath: /data/static
+  uploadsPath: /data/uploads
+
+# ── DB ──────────────────────────────────────────
+db:
+  host: "{{ db_primary_ip }}"
+  port: "5432"
+  name: "hometax_db"
+  cidr: "{{ db_primary_ip }}/32"
+
+# ── Ingress ──────────────────────────────────────
+# app-ingress: 공개 (/ → frontend, /api → backend)
+# 관리자 페이지(/admin → Grafana)는 monitoring 네임스페이스의 grafana-admin-ingress가 담당
+ingress:
+  appHost: "core-flow.site"
+
+# ── Vault ────────────────────────────────────────
+vault:
+  enabled: false
+
+# ── Frontend ─────────────────────────────────────
+# image.repository 는 인프라 변수(harbor_ip) 의존이라 Ansible 이 렌더링,
+# image.tag 는 CI 가 image-tags.yaml 에 커밋마다 업데이트 → helm -f 로 merge
+frontend:
+  replicas: 2
+  maxReplicas: 4
+  image:
+    repository: "{{ harbor_ip }}/nts-dr/frontend"
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+# ── Backend ──────────────────────────────────────
+backend:
+  replicas: 2
+  maxReplicas: 4
+  image:
+    repository: "{{ harbor_ip }}/nts-dr/backend"
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "512Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"

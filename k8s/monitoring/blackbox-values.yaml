@@ -1,0 +1,26 @@
+# k8s/monitoring/blackbox-values.yaml.j2
+image:
+  registry: "10.0.40.253"
+  repository: library/blackbox-exporter
+  tag: "v0.24.0"
+
+nodeSelector:
+  node-role.kubernetes.io/monitoring: "true"
+tolerations:
+  - key: "dedicated"
+    operator: "Equal"
+    value: "monitoring"
+    effect: "NoSchedule"
+
+serviceMonitor:
+  enabled: true
+  defaults:
+    labels:
+      release: prometheus
+  targets:
+    - name: haproxy-proxy-01
+      url: "http://10.0.1.56"
+      module: http_2xx
+    - name: haproxy-proxy-02
+      url: "http://10.0.3.67"
+      module: http_2xx

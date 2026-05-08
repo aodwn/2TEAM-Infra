@@ -1,0 +1,54 @@
+# ============================================================
+# application.yml
+# Ansible 자동 배포용 Spring Boot 설정
+# ============================================================
+
+spring:
+  application:
+    name: hometax-be
+
+  datasource:
+    url: jdbc:postgresql://{{ db_primary_ip }}:{{ db_primary_port }}/{{ db_name }}?sslmode=disable
+    username: {{ db_user }}
+    password: {{ db_password }}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 5
+      connection-timeout: 30000
+      idle-timeout: 600000
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+
+  session:
+    store-type: jdbc
+    jdbc:
+      initialize-schema: always
+
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+
+server:
+  port: {{ app_port }}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: always
+
+cors:
+  allowed-origins: http://localhost:5173,https://hometax.example.com

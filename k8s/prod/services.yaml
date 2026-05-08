@@ -1,0 +1,59 @@
+# ────────────────────────────────────────────────────────────
+# Service — frontend (ClusterIP)
+# 외부 노출은 Ingress가 담당
+# kubectl apply -f services.yaml
+# ────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-svc
+  namespace: prod
+  labels:
+    app: frontend
+spec:
+  selector:
+    app: frontend
+  ports:
+  - name: http
+    port: 80
+    targetPort: 3000
+  type: ClusterIP
+---
+# ────────────────────────────────────────────────────────────
+# Service — backend (ClusterIP)
+# ────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: hometax-be
+  namespace: prod
+  labels:
+    app: backend
+spec:
+  selector:
+    app: backend
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  type: ClusterIP
+---
+# ────────────────────────────────────────────────────────────
+# Service — PostgreSQL ExternalName
+# k8s 외부 DB 연결 (리전 A RDS)
+#
+# Failover 시 아래 externalName을 리전 B RDS로 교체
+# 또는 ConfigMap DB_HOST 방식으로 대체 가능
+# ────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: prod
+spec:
+  type: ExternalName
+  # TODO: 리전 A RDS 엔드포인트 받아서 채울 것
+  externalName: "10.0.20.34" # DB Primary IP
+  ports:
+  - port: 5432
+    targetPort: 5432

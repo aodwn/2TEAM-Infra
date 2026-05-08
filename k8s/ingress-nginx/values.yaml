@@ -1,0 +1,94 @@
+# ============================================================================
+# k8s/ingress-nginx/values.yaml
+# 목적: nginx Ingress Controller Helm values
+#
+# 트래픽 흐름:
+#   Internet → HAProxy(proxy-01 EIP 18.177.73.235, TLS 종단)
+#           → worker NodePort :31080 (HTTP)
+#           → ingress-nginx-controller Pod
+#           → target Service (frontend-svc / hometax-be / grafana)
+#
+# HAProxy가 TLS를 종단하므로 ingress-nginx는 평문 HTTP만 처리함.
+# 동시에 use-forwarded-headers=true 로 HAProxy가 보낸 X-Forwarded-* 를 신뢰.
+# ============================================================================
+
+controller:
+  # ── 서비스 노출 방식 ────────────────────────────────────────────────
+  # 베어메탈 환경이라 LoadBalancer 타입 미지원. NodePort로 노출하고
+  # HAProxy가 앞단에서 워커 노드의 NodePort로 포워딩함.
+  service:
+    type: NodePort
+    nodePorts:
+      http: 31080
+      https: 31443
+
+  # ── IngressClass 등록 ───────────────────────────────────────────────
+  # 기본 IngressClass로 지정 → ingressClassName 미지정 Ingress도 이 컨트롤러가 처리
+  ingressClassResource:
+    name: nginx
+    enabled: true
+    default: true
+
+  # ── 컨트롤러 동작 설정 ──────────────────────────────────────────────
+  config:
+    # HAProxy가 앞단에서 X-Forwarded-* 헤더를 세팅해 보냄
+    # → 이 옵션 켜야 whitelist-source-range annotation이 원본 클라이언트 IP로 동작
+    use-forwarded-headers: "true"
+    compute-full-forwarded-for: "true"
+    # HAProxy의 사설 IP를 신뢰 프록시로 등록 (proxy-01: 10.0.1.78)
+    proxy-real-ip-cidr: "10.0.1.0/24,10.0.3.0/24,10.233.0.0/16,10.0.10.0/24,10.0.11.0/24"
+    # 로그에 실제 클라이언트 IP 표시
+    log-format-upstream: '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_length $request_time [$proxy_upstream_name] $upstream_addr $upstream_response_length $upstream_response_time $upstream_status $req_id'
+
+  # ── ArgoCD Ingress Healthy 이슈 해결 ─────────────────────────────────
+  # 베어메탈은 loadBalancer.ingress[] 가 비어서 ArgoCD가 Progressing 상태로 멈춤
+  # publish-status-address 로 HAProxy EIP를 명시하면 Ingress status에 반영되어 Healthy로 전환
+  # 단, Helm 차트 기본 --publish-service 플래그와 상호 배타적이라 publishService 는 끈다
+  # (v1.10.1: "flags --publish-service and --publish-status-address are mutually exclusive")
+  publishService:
+    enabled: false
+  extraArgs:
+    publish-status-address: "13.192.125.221"
+
+  # ── 메트릭 노출 + ServiceMonitor 자동 등록 ──────────────────────────
+  # kube-prometheus-stack이 release=monitoring-stack 라벨로 ServiceMonitor discovery
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      namespace: ingress-nginx
+      additionalLabels:
+        release: monitoring-stack
+
+  # ── 노드 배치 ────────────────────────────────────────────────────────
+  # Linux 워커에만 배치 (기본값이지만 명시)
+  nodeSelector:
+    kubernetes.io/os: linux
+
+  # ── 복제본 ──────────────────────────────────────────────────────────
+  # 워커 2대(app-01, app-02)에 가급적 분산 배치되도록 replica=2 + soft anti-affinity
+  # Hard(required) 제약은 노드 2대 환경에서 롤링 업데이트 시 신규 파드가 앉을 제3의
+  # 노드가 없어 Pending → 배포 deadlock 을 유발하므로 Soft(preferred) 로 완화한다.
+  # 노드가 3대 이상으로 늘어나면 스케줄러가 자연스럽게 다시 분산시킨다.
+  replicaCount: 2
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: app.kubernetes.io/name
+                  operator: In
+                  values:
+                    - ingress-nginx
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                    - controller
+            topologyKey: kubernetes.io/hostname
+
+  # ── Admission Webhook (ValidatingWebhook) ───────────────────────────
+  # Ingress YAML 문법 검증. 기본 활성화 상태 유지.
+  admissionWebhooks:
+    enabled: true

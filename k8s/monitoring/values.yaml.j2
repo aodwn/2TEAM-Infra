@@ -1,0 +1,318 @@
+# k8s/monitoring/values.yaml.j2
+global:
+  imagePullSecrets:
+    - name: harbor-secret
+
+# 1. Prometheus Operator 설정
+prometheusOperator:
+  image:
+    registry: "{{ harbor_ip }}"
+    repository: library/prometheus-operator
+    tag: "v0.68.0"
+  prometheusConfigReloader:
+    image:
+      registry: "{{ harbor_ip }}"
+      repository: library/prometheus-config-reloader
+      tag: "v0.68.0"
+  nodeSelector:
+    node-role.kubernetes.io/monitoring: "true"
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "monitoring"
+      effect: "NoSchedule"
+
+# 2. Prometheus 설정
+prometheus:
+  prometheusSpec:
+    image:
+      registry: "{{ harbor_ip }}"
+      repository: library/prometheus
+      tag: "v2.47.0"
+    retention: 30d
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          resources:
+            requests:
+              storage: 50Gi
+    nodeSelector:
+      node-role.kubernetes.io/monitoring: "true"
+    tolerations:
+      - key: "dedicated"
+        operator: "Equal"
+        value: "monitoring"
+        effect: "NoSchedule"
+
+    serviceMonitorSelectorNilUsesHelmValues: false
+
+    # 외부 VM 메트릭 수집 (K8s 클러스터 밖 — Node Exporter, PostgreSQL Exporter)
+    additionalScrapeConfigs:
+      - job_name: 'external-node-exporter'
+        scrape_interval: 30s
+        static_configs:
+          - targets: ['{{ hostvars["db-01"]["ansible_host"] }}:9100']
+            labels:
+              tier: db
+              server_name: db-01
+          - targets: ['{{ hostvars["db-02"]["ansible_host"] }}:9100']
+            labels:
+              tier: db
+              server_name: db-02
+          - targets: ['{{ hostvars["proxy-01"]["ansible_host"] }}:9100']
+            labels:
+              tier: proxy
+              server_name: proxy-01
+          - targets: ['{{ hostvars["proxy-02"]["ansible_host"] }}:9100']
+            labels:
+              tier: proxy
+              server_name: proxy-02
+          - targets: ['{{ hostvars["bastion-01"]["ansible_host"] }}:9100']
+            labels:
+              tier: bastion
+              server_name: bastion
+          - targets: ['{{ hostvars["storage-01"]["ansible_host"] }}:9100']
+            labels:
+              tier: storage
+              server_name: storage-01
+      - job_name: 'postgres-exporter'
+        scrape_interval: 30s
+        static_configs:
+          - targets: ['{{ hostvars["db-01"]["ansible_host"] }}:9187']
+            labels:
+              tier: db
+              server_name: db-01
+          - targets: ['{{ hostvars["db-02"]["ansible_host"] }}:9187']
+            labels:
+              tier: db
+              server_name: db-02
+
+# 3. Grafana 설정
+grafana:
+  image:
+    repository: "{{ harbor_ip }}/library/grafana"
+    tag: "10.2.0"
+  sidecar:
+    image:
+      repository: "{{ harbor_ip }}/library/k8s-sidecar"
+      tag: "1.25.2"
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+  adminPassword: "Admin12345"
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 5Gi
+  resources: {}
+  nodeSelector:
+    node-role.kubernetes.io/monitoring: "true"
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "monitoring"
+      effect: "NoSchedule"
+  datasources:
+    datasources.yaml:
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          url: http://monitoring-stack-kube-prom-prometheus.monitoring.svc.cluster.local:9090
+          access: proxy
+          isDefault: true
+        - name: Loki
+          type: loki
+          url: http://loki-stack.monitoring.svc.cluster.local:3100
+          access: proxy
+          isDefault: false
+  # ── /admin 서브패스 서빙 설정 (HAProxy + ingress-nginx 연동) ──
+  # HAProxy + ingress-nginx 앞단에서 https://core-flow.site/admin/* 로 들어온 트래픽을
+  # Grafana가 그대로 받아 처리할 수 있도록 serve_from_sub_path 활성화
+  grafana.ini:
+    server:
+      domain: core-flow.site
+      root_url: "https://core-flow.site/admin"
+      serve_from_sub_path: true
+
+# 4. Alertmanager 설정
+alertmanager:
+  alertmanagerSpec:
+    image:
+      registry: "{{ harbor_ip }}"
+      repository: library/alertmanager
+      tag: "v0.26.0"
+    nodeSelector:
+      node-role.kubernetes.io/monitoring: "true"
+    tolerations:
+      - key: "dedicated"
+        operator: "Equal"
+        value: "monitoring"
+        effect: "NoSchedule"
+  config:
+    route:
+      receiver: 'slack-warning'        # 기본: warning 수준 (낮은 빈도)
+      group_by: ['alertname', 'severity']
+      group_wait: 30s
+      group_interval: 10m
+      repeat_interval: 12h
+      routes:
+        # Watchdog — 항상 발화하는 heartbeat 알람, 억제
+        - match:
+            alertname: Watchdog
+          receiver: 'null'
+        # Kubespray false positive — K8s 내부 컴포넌트 미노출로 인한 오탐 억제
+        - match_re:
+            alertname: 'KubeControllerManagerDown|KubeSchedulerDown|KubeProxyDown'
+          receiver: 'null'
+        # TargetDown — kube 내부 job scrape 실패 억제
+        - match:
+            alertname: TargetDown
+          match_re:
+            job: 'kube-controller-manager|kube-scheduler|kube-proxy'
+          receiver: 'null'
+        # KubePodNotReady built-in 억제 — 전체 네임스페이스 노이즈 (prod 한정 커스텀 룰로 대체)
+        - match:
+            alertname: KubePodNotReady
+          receiver: 'null'
+        # 핵심 알람 1: 서버 다운 / HAProxy 다운 — critical 즉시
+        - match:
+            severity: critical
+          receiver: 'slack-critical'
+          group_wait: 10s
+          group_interval: 5m
+          repeat_interval: 1h
+        # 핵심 알람 2: BurstTrigger (critical severity로 위 route에서 처리)
+    receivers:
+      # Watchdog 억제용 null receiver
+      - name: 'null'
+      # critical / HPA 포화 — 즉시 전송, resolved 포함
+      - name: 'slack-critical'
+        slack_configs:
+          - api_url: '{{ slack_webhook_url }}'
+            channel: '#monitoring-alerts'
+            send_resolved: true
+            title: '{{ "{{" }} if eq .Status "firing" {{ "}}" }}:red_circle: [발생] {{ "{{" }} else {{ "}}" }}:large_green_circle: [해소] {{ "{{" }} end {{ "}}" }}{{ "{{" }} .CommonLabels.alertname {{ "}}" }}'
+            text: >-
+              *심각도:* {{ "{{" }} .CommonLabels.severity {{ "}}" }}
+              {{ "{{" }} range .Alerts {{ "}}" }}
+              • *{{ "{{" }} if .Labels.server_name {{ "}}" }}{{ "{{" }} .Labels.server_name {{ "}}" }}{{ "{{" }} else if .Labels.pod {{ "}}" }}{{ "{{" }} .Labels.pod {{ "}}" }}{{ "{{" }} else if .Labels.instance {{ "}}" }}{{ "{{" }} .Labels.instance {{ "}}" }}{{ "{{" }} else {{ "}}" }}{{ "{{" }} .CommonLabels.alertname {{ "}}" }}{{ "{{" }} end {{ "}}" }}*: {{ "{{" }} .Annotations.summary {{ "}}" }}
+              {{ "{{" }} end {{ "}}" }}
+      # warning 수준 — 낮은 빈도, resolved 포함
+      - name: 'slack-warning'
+        slack_configs:
+          - api_url: '{{ slack_webhook_url }}'
+            channel: '#monitoring-alerts'
+            send_resolved: true
+            title: '{{ "{{" }} if eq .Status "firing" {{ "}}" }}:warning: [경고] {{ "{{" }} else {{ "}}" }}:large_green_circle: [복구] {{ "{{" }} end {{ "}}" }}{{ "{{" }} .CommonLabels.alertname {{ "}}" }}'
+            text: >-
+              *심각도:* {{ "{{" }} .CommonLabels.severity {{ "}}" }}
+              {{ "{{" }} range .Alerts {{ "}}" }}
+              • *{{ "{{" }} if .Labels.server_name {{ "}}" }}{{ "{{" }} .Labels.server_name {{ "}}" }}{{ "{{" }} else if .Labels.pod {{ "}}" }}{{ "{{" }} .Labels.pod {{ "}}" }}{{ "{{" }} else if .Labels.instance {{ "}}" }}{{ "{{" }} .Labels.instance {{ "}}" }}{{ "{{" }} else {{ "}}" }}{{ "{{" }} .CommonLabels.alertname {{ "}}" }}{{ "{{" }} end {{ "}}" }}*: {{ "{{" }} .Annotations.summary {{ "}}" }}
+              {{ "{{" }} end {{ "}}" }}
+
+# 5. Alert Rules
+additionalPrometheusRulesMap:
+  custom-alert-rules:
+    groups:
+      - name: infra-alerts
+        rules:
+          - alert: NodeDown
+            expr: up{job="external-node-exporter"} == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "{{ '{{' }} $labels.server_name {{ '}}' }} 노드 다운 ({{ '{{' }} $labels.instance {{ '}}' }})"
+              description: "외부 VM {{ '{{' }} $labels.server_name {{ '}}' }} ({{ '{{' }} $labels.instance {{ '}}' }})의 Node Exporter가 2분 이상 응답 없음"
+          - alert: DiskUsageHigh
+            expr: (1 - node_filesystem_avail_bytes{fstype!="tmpfs"} / node_filesystem_size_bytes) * 100 > 85
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ '{{' }} $labels.instance {{ '}}' }} 디스크 사용률 {{ '{{' }} $value | printf \"%.1f\" {{ '}}' }}%"
+              description: "디스크 사용률이 85%를 초과하여 5분 이상 지속"
+          - alert: MemoryUsageHigh
+            expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ '{{' }} $labels.instance {{ '}}' }} 메모리 사용률 {{ '{{' }} $value | printf \"%.1f\" {{ '}}' }}%"
+              description: "메모리 사용률이 90%를 초과하여 5분 이상 지속"
+      - name: db-alerts
+        rules:
+          - alert: PostgreSQLDown
+            expr: pg_up == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "{{ '{{' }} $labels.instance {{ '}}' }} PostgreSQL 다운"
+              description: "PostgreSQL Exporter가 DB 연결 실패"
+          - alert: ReplicationLagHigh
+            expr: pg_stat_replication_pg_wal_lsn_diff > 104857600
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "레플리케이션 지연 {{ '{{' }} $value | humanize1024 {{ '}}' }}B"
+              description: "Primary-Standby WAL 지연이 100MB 초과하여 5분 이상 지속"
+      - name: service-alerts
+        rules:
+          - alert: PodCrashLooping
+            expr: increase(kube_pod_container_status_restarts_total{namespace="prod"}[15m]) > 3
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ '{{' }} $labels.pod {{ '}}' }} 파드 반복 재시작"
+              description: "{{ '{{' }} $labels.namespace {{ '}}' }}/{{ '{{' }} $labels.pod {{ '}}' }}가 15분 내 3회 이상 재시작"
+          - alert: HAProxyDown
+            expr: probe_success{job="blackbox"} == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "{{ '{{' }} $labels.instance {{ '}}' }} HAProxy 응답 없음"
+              description: "Blackbox Exporter가 HAProxy 엔드포인트에 2분 이상 접근 불가"
+          - alert: PodNotReady
+            expr: kube_pod_status_ready{namespace="prod",condition="true"} == 0
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ '{{' }} $labels.pod {{ '}}' }} 파드 준비 안됨"
+              description: "prod/{{ '{{' }} $labels.pod {{ '}}' }} 파드가 5분 이상 Ready 상태 아님"
+
+# 6. K8s Node Exporter (DaemonSet)
+nodeExporter:
+  image:
+    registry: "{{ harbor_ip }}"
+    repository: library/node-exporter
+    tag: "v1.6.1"
+  resources: {}
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "monitoring"
+      effect: "NoSchedule"
+    - operator: "Exists"
+
+# 7. Kube State Metrics 설정
+kubeStateMetrics:
+  image:
+    registry: "{{ harbor_ip }}"
+    repository: library/kube-state-metrics
+    tag: "v2.10.0"
+  resources: {}
+  nodeSelector:
+    node-role.kubernetes.io/monitoring: "true"
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "monitoring"
+      effect: "NoSchedule"

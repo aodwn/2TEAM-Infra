@@ -1,0 +1,27 @@
+# ── values-dr.yaml ───────────────────────────────────────────
+# 서울 DR 환경 override — values.yaml 위에 덮어씀
+# 이 파일은 Ansible이 자동 생성합니다. 직접 수정하지 마세요.
+# helm upgrade hometax ./k8s/charts/hometax \
+#   -f values.yaml -f values-dr.yaml -n prod
+# ─────────────────────────────────────────────────────────────
+
+db:
+  host: "{{ rds_endpoint }}"
+
+ingress:
+  appHost: "core-flow.site"
+  adminHost: "admin.example.com"
+
+# ECR 사용 시 Node IAM Role(AmazonEC2ContainerRegistryReadOnly)로 인증
+# harbor-secret 불필요
+imagePullSecret: ""
+
+frontend:
+  replicas: 1
+  image:
+    repository: "{{ ecr_frontend_url }}"
+
+backend:
+  replicas: 1
+  image:
+    repository: "{{ ecr_backend_url }}"

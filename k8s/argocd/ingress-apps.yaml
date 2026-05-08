@@ -1,0 +1,53 @@
+# ────────────────────────────────────────────────────────────
+# k8s/argocd/ingress-apps.yaml
+# 목적: nginx Ingress Controller를 ArgoCD로 자동 배포
+#
+# 구조: monitoring-apps.yaml과 동일한 Multi-source 패턴
+#   - Source 1: 공식 Helm 차트
+#   - Source 2: 우리 Git 저장소의 values.yaml
+#
+# 배포 대상: ingress-nginx 네임스페이스 (CreateNamespace=true)
+# 트래픽 경로: HAProxy(proxy-01) → NodePort 31080 → ingress-nginx
+# ────────────────────────────────────────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ingress-nginx
+  namespace: argocd
+  labels:
+    app: ingress-nginx
+    env: infra
+spec:
+  project: default
+  sources:
+    # Source 1: 공식 ingress-nginx Helm Repository
+    - repoURL: 'https://kubernetes.github.io/ingress-nginx'
+      chart: ingress-nginx
+      targetRevision: 4.10.1 # 차트 버전 고정 (안정성)
+      helm:
+        valueFiles:
+          - $values/k8s/ingress-nginx/values.yaml
+
+    # Source 2: 설정이 담긴 Git 저장소
+    - repoURL: 'https://github.com/2Team-Sessac/2TEAM-Infra.git'
+      targetRevision: develop # 테스트 시에는 작업 브랜치명으로 변경 가능
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ingress-nginx
+
+  ignoreDifferences:
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      name: ingress-nginx-admission
+      jsonPointers:
+        - /webhooks/0/clientConfig/caBundle
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

@@ -1,0 +1,3 @@
+config_dir: "/home/ubuntu/app/config"
+spring_service_name: "springboot"
+app_port: "8080"

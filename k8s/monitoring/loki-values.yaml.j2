@@ -1,0 +1,31 @@
+# k8s/monitoring/loki-values.yaml.j2
+loki:
+  image:
+    repository: "{{ harbor_ip }}/library/loki"
+    tag: "2.9.2"
+  service:
+    type: NodePort
+    nodePort: {{ loki_nodeport }}
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 50Gi
+  nodeSelector:
+    node-role.kubernetes.io/monitoring: "true"
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "monitoring"
+      effect: "NoSchedule"
+
+promtail:
+  image:
+    registry: "{{ harbor_ip }}"
+    repository: library/promtail
+    tag: "2.9.2"
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "monitoring"
+      effect: "NoSchedule"
+    - operator: "Exists"

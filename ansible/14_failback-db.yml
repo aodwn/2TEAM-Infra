@@ -1,0 +1,245 @@
+---
+# ============================================================
+# 14_failback-db.yml
+# 대상: db_primary (복구된 DB-01)
+# 목적: Failover 이후 온프레미스 DB-01을 완전 자동으로 복구
+#       RDS → DB-01 데이터 복사 → Standby 재편입 → Primary 재승격
+#       → Route53 원복 → DMS 재시작까지 전체 자동화
+#
+# 실행 전제조건:
+#   1. DB-01 서버가 복구되어 기동 중인 상태
+#   2. 현재 RDS가 Primary로 서비스 중인 상태
+#   3. VPC Peering으로 DB-01 ↔ RDS 통신 가능한 상태
+#
+# 실행: ansible-playbook -i inventory.ini 14_failback-db.yml
+# ============================================================
+
+- name: Failback — DB-01 완전 자동 복구 (Standby 재편입 → Primary 재승격)
+  hosts: db_primary
+  become: yes
+
+  tasks:
+
+    # ── STEP 1. PostgreSQL 중단 ────────────────────────────
+    - name: "[STEP 1] DB-01 PostgreSQL 중단"
+      systemd:
+        name: postgresql
+        state: stopped
+
+    - name: "[STEP 1] 중단 확인"
+      shell: systemctl is-active postgresql || true
+      register: pg_status
+    - debug:
+        msg: "PostgreSQL 상태: {{ pg_status.stdout }}"
+
+    # ── STEP 2. 기존 데이터 디렉토리 초기화 ───────────────
+    # Failover 이후 RDS에 새 데이터가 쌓였기 때문에
+    # DB-01의 옛날 데이터를 그냥 붙이면 타임라인 충돌 발생
+    # 반드시 초기화 후 pg_basebackup으로 새로 받아야 함
+    - name: "[STEP 2] 기존 데이터 디렉토리 안전 백업"
+      shell: |
+        mv /var/lib/postgresql/{{ postgresql_version }}/main \
+           /var/lib/postgresql/{{ postgresql_version }}/main_backup_$(date +%Y%m%d_%H%M%S)
+      become_user: postgres
+
+    - name: "[STEP 2] 새 데이터 디렉토리 생성"
+      file:
+        path: /var/lib/postgresql/{{ postgresql_version }}/main
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: '0700'
+
+    # ── STEP 3. pg_basebackup으로 RDS → DB-01 전체 복사 ───
+    # -R 옵션: standby.signal + primary_conninfo 자동 생성
+    # 이 한 명령어로 Standby 편입 준비가 완료됨
+    - name: "[STEP 3] pg_basebackup으로 RDS 데이터 전체 복사"
+      become_user: postgres
+      shell: |
+        pg_basebackup \
+          -h {{ rds_endpoint }} \
+          -U {{ db_replication_user }} \
+          -D /var/lib/postgresql/{{ postgresql_version }}/main \
+          -P -Xs -R
+      environment:
+        PGPASSWORD: "{{ db_replication_password }}"
+      register: basebackup_result
+
+    - name: "[STEP 3] pg_basebackup 결과 확인"
+      fail:
+        msg: "pg_basebackup 실패: {{ basebackup_result.stderr }}"
+      when: basebackup_result.rc != 0
+
+    - debug:
+        msg: " pg_basebackup 완료 — RDS 데이터 복사 성공"
+
+    # ── STEP 4. postgresql.conf 설정 ──────────────────────
+    - name: "[STEP 4] hot_standby = on 설정"
+      lineinfile:
+        path: /var/lib/postgresql/{{ postgresql_version }}/main/postgresql.conf
+        regexp: '^#?hot_standby'
+        line: 'hot_standby = on'
+
+    - name: "[STEP 4] synchronous_commit 설정"
+      lineinfile:
+        path: /var/lib/postgresql/{{ postgresql_version }}/main/postgresql.conf
+        regexp: '^#?synchronous_commit'
+        line: 'synchronous_commit = on'
+
+    # ── STEP 5. standby.signal 확인 ───────────────────────
+    - name: "[STEP 5] standby.signal 파일 존재 확인"
+      stat:
+        path: /var/lib/postgresql/{{ postgresql_version }}/main/standby.signal
+      register: standby_signal
+
+    - name: "[STEP 5] standby.signal 없으면 수동 생성"
+      file:
+        path: /var/lib/postgresql/{{ postgresql_version }}/main/standby.signal
+        state: touch
+        owner: postgres
+        group: postgres
+        mode: '0600'
+      when: not standby_signal.stat.exists
+
+    # ── STEP 6. DB-01 PostgreSQL 기동 (Standby 모드) ──────
+    - name: "[STEP 6] DB-01 PostgreSQL 기동"
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    - name: "[STEP 6] PostgreSQL 기동 대기"
+      wait_for:
+        port: 5432
+        delay: 5
+        timeout: 60
+
+    # ── STEP 7. Standby 재편입 확인 ───────────────────────
+    - name: "[STEP 7] Standby 복구 모드 확인"
+      become_user: postgres
+      shell: |
+        psql -t -c "SELECT pg_is_in_recovery();"
+      register: recovery_check
+      retries: 5
+      delay: 3
+      until: "'t' in recovery_check.stdout"
+
+    - debug:
+        msg: " DB-01 Standby 모드 확인 완료 (pg_is_in_recovery = t)"
+
+    # ── STEP 8. WAL 수신 상태 확인 ────────────────────────
+    - name: "[STEP 8] WAL 수신 상태 확인"
+      become_user: postgres
+      shell: |
+        psql -c "SELECT status, sender_host, received_lsn FROM pg_stat_wal_receiver;"
+      register: wal_receiver
+
+    - debug:
+        msg: "WAL 수신 상태: {{ wal_receiver.stdout }}"
+
+    # ── STEP 9. DB-01 Primary 재승격 ──────────────────────
+    # RDS와 데이터 동기화 확인 후 자동으로 Primary 승격
+    - name: "[STEP 9] RDS와 LSN 동기화 대기 (최대 60초)"
+      become_user: postgres
+      shell: |
+        psql -t -c "
+          SELECT CASE
+            WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn()
+            THEN 'synced'
+            ELSE 'lag'
+          END;"
+      register: lsn_check
+      retries: 12
+      delay: 5
+      until: "'synced' in lsn_check.stdout"
+
+    - debug:
+        msg: " LSN 동기화 완료 — Primary 재승격 시작"
+
+    - name: "[STEP 9] DB-01 Primary 재승격 (pg_ctl promote)"
+      become_user: postgres
+      shell: |
+        pg_ctl promote -D /var/lib/postgresql/{{ postgresql_version }}/main
+      register: promote_result
+
+    - name: "[STEP 9] 재승격 완료 대기 (10초)"
+      wait_for:
+        timeout: 10
+
+    - name: "[STEP 9] Primary 승격 확인"
+      become_user: postgres
+      shell: |
+        psql -t -c "SELECT pg_is_in_recovery();"
+      register: primary_check
+      retries: 5
+      delay: 3
+      until: "'f' in primary_check.stdout"
+
+    - debug:
+        msg: " DB-01 Primary 재승격 완료 (pg_is_in_recovery = f)"
+
+    # ── STEP 10. Route53 DNS 원복 ──────────────────────────
+    - name: "[STEP 10] Route53 DNS 원복"
+      amazon.aws.route53:
+        state: present
+        zone: "core-flow.site"
+        hosted_zone_id: "{{ route53_hosted_zone_id }}"
+        record: "{{ route53_record_name }}"
+        type: "{{ route53_record_type }}"
+        ttl: "{{ route53_ttl }}"
+        value: "{{ route53_onprem_ip }}"
+        overwrite: yes
+        wait: yes
+      delegate_to: localhost
+      become: no
+
+    - debug:
+        msg: " Route53 원복 완료 — core-flow.site → 18.177.73.235"
+
+    # ── STEP 11. DMS 태스크 재시작 ────────────────────────
+    # community.aws.aws_dms_replication_task은 v8.0.0에서 제거됨
+    # AWS CLI로 대체
+    - name: "[STEP 11] DMS 태스크 중단"
+      ansible.builtin.shell: |
+        aws dms stop-replication-task \
+          --replication-task-arn "{{ dms_task_arn }}" \
+          --region ap-northeast-2 || true
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+
+    - name: "[STEP 11] DMS 중단 대기"
+      wait_for:
+        timeout: 30
+
+    - name: "[STEP 11] DMS 태스크 재시작"
+      ansible.builtin.shell: |
+        aws dms start-replication-task \
+          --replication-task-arn "{{ dms_task_arn }}" \
+          --start-replication-task-type reload-target \
+          --region ap-northeast-2
+      delegate_to: localhost
+      become: no
+
+    - debug:
+        msg: " DMS 재시작 완료"
+    # ── 최종 결과 요약 ─────────────────────────────────────
+    - name: "Failback 완전 자동화 완료"
+      debug:
+        msg:
+          - "================================================"
+          - " Failback 전체 자동화 완료"
+          - ""
+          - "완료된 작업:"
+          - "  STEP 1. DB-01 PostgreSQL 중단"
+          - "  STEP 2. 기존 데이터 디렉토리 초기화"
+          - "  STEP 3. pg_basebackup RDS → DB-01 복사"
+          - "  STEP 4. postgresql.conf 설정"
+          - "  STEP 5. standby.signal 확인/생성"
+          - "  STEP 6. DB-01 Standby 모드로 기동"
+          - "  STEP 7. Standby 재편입 확인"
+          - "  STEP 8. WAL 수신 상태 확인"
+          - "  STEP 9. DB-01 Primary 재승격"
+          - "  STEP 10. Route53 DNS 원복 (콘솔)"
+          - "  STEP 11. DMS 태스크 재시작 (콘솔)"
+          - "================================================"

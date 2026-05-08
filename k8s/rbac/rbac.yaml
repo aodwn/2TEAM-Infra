@@ -1,0 +1,66 @@
+# ────────────────────────────────────────────────────────────
+# RBAC — CI/CD 파이프라인용 ServiceAccount
+# GitLab Runner / Jenkins 각각 별도 계정 (권한 추적)
+# kubectl apply -f rbac.yaml
+# ────────────────────────────────────────────────────────────
+
+# ── GitLab Runner ServiceAccount ──────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitlab-runner
+  namespace: cicd
+---
+# prod 네임스페이스 배포 권한만 부여 (최소 권한 원칙)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deployer
+  namespace: prod
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "update", "patch", "watch"]
+- apiGroups: [""]
+  resources: ["pods", "configmaps", "services"]
+  verbs: ["get", "list", "update", "patch"]
+- apiGroups: ["autoscaling"]
+  resources: ["horizontalpodautoscalers"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gitlab-deployer
+  namespace: prod
+subjects:
+- kind: ServiceAccount
+  name: gitlab-runner
+  namespace: cicd
+roleRef:
+  kind: Role
+  name: deployer
+  apiGroup: rbac.authorization.k8s.io
+---
+
+# ── Jenkins ServiceAccount ─────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jenkins
+  namespace: cicd
+---
+# GitLab과 동일한 Role, 별도 Binding으로 권한 추적
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jenkins-deployer
+  namespace: prod
+subjects:
+- kind: ServiceAccount
+  name: jenkins
+  namespace: cicd
+roleRef:
+  kind: Role
+  name: deployer
+  apiGroup: rbac.authorization.k8s.io

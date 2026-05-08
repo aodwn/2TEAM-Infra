@@ -1,0 +1,56 @@
+# ansible/site.yml
+
+# ── 0단계: K8s 클러스터 구성 ──────────────────────────────────────────────────
+- import_playbook: 0_install-k8s.yml
+
+# ── 1단계: NFS 서버 설치 ──────────────────────────────────────────────────────
+- import_playbook: 7_install-nfs.yml
+
+# ── 2단계: Harbor 레지스트리 설치 ─────────────────────────────────────────────
+- import_playbook: 8_install-harbor.yml
+
+# ── 3단계: PostgreSQL 설치 ────────────────────────────────────────────────────
+- import_playbook: 1_install-postgresql.yml
+
+# ── 4단계: PostgreSQL 복제 설정 ───────────────────────────────────────────────
+- import_playbook: 2_setup-replication.yml
+
+# ── 5단계: PostgreSQL 백업 설정 ───────────────────────────────────────────────
+- import_playbook: 3_setup-backup.yml
+
+# ── 6단계: Worker/CP Docker insecure-registry 설정 ────────────────────────────
+- import_playbook: 10_configure-docker-registry.yml
+
+# ── 7단계: K8s 리소스 초기 설정 + 앱 배포 ────────────────────────────────────
+# (ConfigMap이 application.yml 역할 대체, 4_deploy-app-config.yml 불필요)
+- import_playbook: 11_setup-k8s-resources.yml
+
+# ── 8단계: 전체 검증 ──────────────────────────────────────────────────────────
+- import_playbook: 5_verify-all.yml
+
+# ── 9단계: Self-hosted Runner 설치 ────────────────────────────────────────────
+- import_playbook: 9_install-runner.yml
+
+# ── 10단계: VM 모니터링 에이전트 설치 (Node Exporter, Promtail) ──────────────
+# 대상: db, proxy, bastion, storage (K8s 노드 제외)
+- import_playbook: 12_install-monitoring-agents.yml
+
+# ── 11단계: K8s 모니터링 스택 배포 (ArgoCD 경유) ─────────────────────────────
+# 대상: K8s 전체 노드 (DaemonSet) — 12단계와 대상 호스트 겹치지 않음
+- import_playbook: 14_deploy-monitoring-stack.yml
+
+# ── 12단계: HAProxy 설치 (앞단 L7 + TLS 종단) ────────────────────────────────
+# Let's Encrypt DNS-01 인증서 발급, core-flow.site → ingress-nginx NodePort 포워딩
+# 선행: Route53 A 레코드 + proxy-01 Route53 IAM Role 부착
+- import_playbook: 13_install-haproxy.yml
+
+# 제외 항목
+# 4_deploy-app-config.yml  → Spring Boot가 K8s 파드로 전환됨, VM 배포 불필요
+# 6_restore-to-rds.yml     → DR 복구용, 평상시 자동화에 불필요
+# ping-test.yml            → 수동 연결 테스트용
+# deploy-db-connection.yml → 수동 배포용
+
+# ── 클라우드(EKS) 전용 플레이북 (site.yml과 별도 실행) ──────────────────────────
+# 15_setup-eks-karpenter.yml → 서울 EKS Karpenter 설치 + NodePool/EC2NodeClass 적용
+#   선행: terraform/cloud (3-compute) apply 완료
+#   실행: ansible-playbook -i inventory/hosts.ini 15_setup-eks-karpenter.yml

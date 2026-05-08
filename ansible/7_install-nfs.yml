@@ -1,0 +1,42 @@
+- hosts: harbor_nfs
+  become: yes
+
+  tasks:
+    - name: NFS 패키지 설치
+      apt:
+        name: nfs-kernel-server
+        state: present
+        update_cache: yes
+
+    - name: NFS 공유 디렉토리 생성
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: nobody
+        group: nogroup
+        mode: "0777"
+      loop: "{{ nfs_export_dirs }}"
+
+    - name: /etc/exports 설정
+      copy:
+        content: |
+          /data/uploads  {{ nfs_clients }}(rw,sync,no_subtree_check,no_root_squash)
+          /data/static   {{ nfs_clients }}(rw,sync,no_subtree_check,no_root_squash)
+        dest: /etc/exports
+
+    - name: NFS exports 적용
+      command: exportfs -ra
+
+    - name: NFS 서비스 시작
+      systemd:
+        name: nfs-kernel-server
+        state: started
+        enabled: yes
+
+    - name: 동작 확인
+      command: showmount -e localhost
+      register: result
+
+    - name: 결과 출력
+      debug:
+        msg: "{{ result.stdout }}"

@@ -1,0 +1,13 @@
+local   all             all                                     peer
+host    all             all             127.0.0.1/32            scram-sha-256
+host    all             all             ::1/128                 scram-sha-256
+host    replication     {{ db_replication_user }}    10.0.0.0/8      md5
+host    all             {{ db_user }}               10.0.0.0/8      md5
+host    all             all                         10.0.0.0/8      md5
+host    {{ db_name }}   {{ db_user }}               10.0.0.0/16     md5
+# DMS CDC replication instance 접근 허용 (172.20.0.0/16)
+host    replication     {{ db_user }}               172.20.0.0/16   md5
+host    {{ db_name }}   {{ db_user }}               172.20.0.0/16   md5
+# DMS 역방향 복제 인스턴스 명시적 허용 (RDS→온프레미스, 172.20.11.45)
+# 위 /16 대역에 포함되지만 IP 고정 시 추적 용이하도록 개별 등록
+host    {{ db_name }}   {{ db_user }}               172.20.11.45/32 md5

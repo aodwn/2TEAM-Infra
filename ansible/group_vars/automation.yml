@@ -1,0 +1,29 @@
+# automation 그룹 전용 변수 (공통 변수는 all.yml 참조)
+# harbor_*, nfs_clients, runner_* 는 all.yml에서 상속
+
+# ── DB 접속 별칭 (플레이북에서 db_host/db_username으로 참조하는 경우) ──
+# db_name, db_password 는 all.yml 에서 동일한 이름으로 자동 상속되므로 별칭 불필요
+# (자기 자신을 참조하면 Ansible 템플릿 재귀 에러 발생)
+db_host: "{{ db_primary_ip }}"
+db_port: "{{ db_primary_port }}"
+db_username: "{{ db_user }}"
+
+# ── 앱 서버 설정 ─────────────────────────────────
+app_port: "8080"
+app_dir: "/home/ubuntu/app"
+config_dir: "/home/ubuntu/app/config"
+spring_service_name: "springboot"
+nginx_port: "80"
+backend_port: "8080"
+
+# ── NFS 내보내기 경로 (storage-01 전용) ──────────
+nfs_export_path: "/data/nfs"
+
+# ── ArgoCD Git 레포 자격증명 ──────────────────────
+# 실행 시 -e 로 전달 (GitHub Secrets: ARGOCD_USERNAME, ARGOCD_PAT)
+# 예: -e "argocd_username=rainyday1367" -e "argocd_pat=ghp_xxxxx"
+
+# ── ArgoCD GitHub Webhook Secret ──────────────────
+# GitHub repo Webhook 등록 시 사용한 Secret 값 (openssl rand -hex 20 으로 생성)
+# 실행 시 -e 로 전달
+# 예: -e "argocd_webhook_secret=9c8400667803a302ef1846340858e54e237c8d89"

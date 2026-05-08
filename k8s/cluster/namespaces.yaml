@@ -1,0 +1,38 @@
+# ────────────────────────────────────────────────────────────
+# Namespace 정의
+# kubectl apply -f namespaces.yaml
+# ────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+  labels:
+    env: production
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    env: monitoring
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cicd
+  labels:
+    env: cicd
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault
+  labels:
+    env: vault
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argocd
+  labels:
+    env: argocd

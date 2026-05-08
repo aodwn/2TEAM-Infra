@@ -1,0 +1,21 @@
+# ==============================================================================
+# Node Exporter Systemd 서비스 유닛 파일
+# ==============================================================================
+# 역할: OS 부팅 시 node_exporter(메트릭 수집기) 데몬을 백그라운드로 자동 실행합니다.
+[Unit]
+Description=Node Exporter
+# 네트워크가 연결된 후에 서비스가 시작되도록 보장합니다.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# 보안을 위해 root 대신 전용 계정(prometheus)으로 실행
+User=prometheus
+Group=prometheus
+Type=simple
+# 실행할 바이너리 경로
+ExecStart=/usr/local/bin/node_exporter
+
+[Install]
+# 멀티 유저 모드(기본 CLI 환경)에서 실행되도록 지정
+WantedBy=multi-user.target

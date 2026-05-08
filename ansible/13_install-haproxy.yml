@@ -1,0 +1,247 @@
+# ==============================================================================
+# 13_install-haproxy.yml
+# 목적: proxy-01, proxy-02에 HAProxy 설치 + Let's Encrypt DNS-01 TLS 종단 구성
+#       Active-Standby HA 구성 (EIP 재연결 방식)
+#
+# 실행 대상: proxy 그룹 전체 (proxy-01 MASTER, proxy-02 BACKUP)
+#
+# HA 구조:
+#   평상시: 인터넷 → VIP EIP → proxy-01 (MASTER)
+#   장애 시: proxy-02가 proxy-01 헬스체크 실패 감지 (30초 간격, 3회 연속)
+#            → AWS API로 VIP EIP를 proxy-02로 이동 (자동 Failover)
+#   복구 시: haproxy-failover.sh proxy-01 (수동 Failback)
+#
+# 선행 조건:
+#   - Route53 Hosted Zone(core-flow.site) 생성 및 Gabia NS 위임 완료
+#   - A 레코드: core-flow.site → VIP EIP
+#   - proxy-01, proxy-02 EC2 모두 Route53 + EIP 재연결 IAM Role 부착
+#     (terraform/onpre/iam_proxy.tf — 팀원 작업 필요: docs/terraform-haproxy-ha-request.md 참고)
+# ==============================================================================
+- hosts: proxy
+  become: yes
+  vars:
+    domain: "core-flow.site"
+    letsencrypt_email: "rainyday1367@naver.com"
+    haproxy_cert_dir: "/etc/haproxy/certs"
+    haproxy_cert_path: "/etc/haproxy/certs/{{ domain }}.pem"
+    ingress_http_nodeport: 31080
+    haproxy_backend_nodes:
+      - { name: worker-01, ip: "{{ hostvars['app-01']['ansible_host'] }}" }
+      - { name: worker-02, ip: "{{ hostvars['app-02']['ansible_host'] }}" }
+    aws_region: "ap-northeast-1"
+    healthcheck_script_path: "/usr/local/bin/haproxy-healthcheck.sh"
+    failover_script_path: "/usr/local/bin/haproxy-failover.sh"
+
+  tasks:
+    # ── 1. 패키지 설치 ───────────────────────────────────────────────────
+    - name: APT 캐시 업데이트
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: HAProxy + certbot 패키지 설치
+      apt:
+        name:
+          - haproxy
+          - certbot
+          - python3-certbot-dns-route53
+        state: present
+
+    # ── 2. 인증서 디렉토리 준비 ─────────────────────────────────────────
+    - name: HAProxy certs 디렉토리 생성
+      file:
+        path: "{{ haproxy_cert_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    # ── 3. Let's Encrypt 인증서 발급 / 확장 (DNS-01) ────────────────────
+    # proxy-01, proxy-02 각각 독립 발급 (둘 다 Route53 IAM Role 필요)
+    - name: 기존 Let's Encrypt 인증서 존재 여부 확인
+      stat:
+        path: "/etc/letsencrypt/live/{{ domain }}/fullchain.pem"
+      register: le_cert
+
+    - name: 기존 인증서 와일드카드 SAN 포함 여부 확인
+      shell: >
+        openssl x509 -in /etc/letsencrypt/live/{{ domain }}/cert.pem
+        -text -noout 2>/dev/null | grep -q "\*\.{{ domain }}"
+      register: wildcard_check
+      when: le_cert.stat.exists
+      changed_when: false
+      failed_when: false
+
+    - name: Let's Encrypt 인증서 발급 (DNS-01 via Route53) — 신규
+      command: >
+        certbot certonly
+        --dns-route53
+        --non-interactive
+        --agree-tos
+        --email {{ letsencrypt_email }}
+        -d {{ domain }}
+        -d "*.{{ domain }}"
+      when: not le_cert.stat.exists
+      register: certbot_issued
+
+    - name: Let's Encrypt 인증서 확장 (wildcard SAN 추가) — 기존 인증서
+      command: >
+        certbot certonly
+        --dns-route53
+        --non-interactive
+        --agree-tos
+        --email {{ letsencrypt_email }}
+        --expand
+        -d {{ domain }}
+        -d "*.{{ domain }}"
+      when: le_cert.stat.exists and wildcard_check.rc != 0
+      register: certbot_expanded
+
+    - name: certbot 결과 출력
+      debug:
+        var: "{{ item }}"
+      loop:
+        - certbot_issued.stdout_lines
+        - certbot_expanded.stdout_lines
+      when: certbot_issued.changed | default(false) or certbot_expanded.changed | default(false)
+
+    # ── 4. HAProxy용 PEM 결합 (fullchain + privkey) ─────────────────────
+    - name: HAProxy PEM 파일 존재 여부 확인
+      stat:
+        path: "{{ haproxy_cert_path }}"
+      register: haproxy_pem
+
+    - name: HAProxy PEM 파일 생성/갱신
+      shell: |
+        cat /etc/letsencrypt/live/{{ domain }}/fullchain.pem \
+            /etc/letsencrypt/live/{{ domain }}/privkey.pem \
+            > {{ haproxy_cert_path }}
+        chmod 600 {{ haproxy_cert_path }}
+      register: haproxy_pem_result
+      when: >
+        (certbot_issued.changed | default(false)) or
+        (certbot_expanded.changed | default(false)) or
+        not haproxy_pem.stat.exists
+
+    # ── 5. 인증서 갱신 후 자동 PEM 재생성 + reload 훅 ────────────────────
+    - name: Let's Encrypt deploy hook 디렉토리 생성
+      file:
+        path: /etc/letsencrypt/renewal-hooks/deploy
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: HAProxy 갱신 훅 배치
+      template:
+        src: templates/haproxy-renew-hook.sh.j2
+        dest: /etc/letsencrypt/renewal-hooks/deploy/haproxy.sh
+        owner: root
+        group: root
+        mode: '0755'
+
+    # ── 6. HAProxy 설정 배치 ─────────────────────────────────────────────
+    - name: HAProxy 설정 파일 배치
+      template:
+        src: templates/haproxy.cfg.j2
+        dest: /etc/haproxy/haproxy.cfg
+        owner: root
+        group: root
+        mode: '0644'
+        backup: yes
+      register: haproxy_cfg
+
+    - name: HAProxy 설정 문법 검사
+      command: haproxy -c -f /etc/haproxy/haproxy.cfg
+      changed_when: false
+
+    # ── 7. HAProxy 시작 / reload ─────────────────────────────────────────
+    - name: HAProxy 서비스 enable + start
+      systemd:
+        name: haproxy
+        enabled: yes
+        state: started
+
+    - name: HAProxy reload (설정 또는 인증서 변경 시)
+      systemd:
+        name: haproxy
+        state: reloaded
+      when: haproxy_cfg.changed or (haproxy_pem_result.changed | default(false))
+
+    # ── 8. 수동 Failover 스크립트 배치 (양쪽 모두) ──────────────────────
+    - name: 수동 Failover/Failback 스크립트 배치
+      template:
+        src: templates/haproxy-failover.sh.j2
+        dest: "{{ failover_script_path }}"
+        owner: root
+        group: root
+        mode: '0755'
+
+    # ── 9. 자동 헬스체크 + Failover (proxy-02 전용) ──────────────────────
+    - name: 헬스체크 스크립트 배치 (proxy-02만)
+      template:
+        src: templates/haproxy-healthcheck.sh.j2
+        dest: "{{ healthcheck_script_path }}"
+        owner: root
+        group: root
+        mode: '0755'
+      when: inventory_hostname == 'proxy-02'
+
+    - name: 헬스체크 systemd 서비스 파일 배치 (proxy-02만)
+      copy:
+        dest: /etc/systemd/system/haproxy-healthcheck.service
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=HAProxy Primary Health Check & Auto Failover
+          After=network.target
+
+          [Service]
+          Type=oneshot
+          ExecStart={{ healthcheck_script_path }}
+      when: inventory_hostname == 'proxy-02'
+
+    - name: 헬스체크 systemd 타이머 배치 (proxy-02만, 30초 간격)
+      copy:
+        dest: /etc/systemd/system/haproxy-healthcheck.timer
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=HAProxy Primary Health Check Timer
+          Requires=haproxy-healthcheck.service
+
+          [Timer]
+          OnBootSec=60
+          OnUnitActiveSec=30s
+
+          [Install]
+          WantedBy=timers.target
+      when: inventory_hostname == 'proxy-02'
+
+    - name: 헬스체크 타이머 enable + start (proxy-02만)
+      systemd:
+        name: haproxy-healthcheck.timer
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      when: inventory_hostname == 'proxy-02'
+
+    # ── 10. 상태 확인 ─────────────────────────────────────────────────────
+    - name: HAProxy 상태 확인
+      command: systemctl is-active haproxy
+      register: haproxy_status
+      changed_when: false
+      failed_when: haproxy_status.stdout != "active"
+
+    - name: HAProxy 리스너 확인
+      command: ss -tlnp
+      register: listeners
+      changed_when: false
+
+    - name: HAProxy 리스너 결과
+      debug:
+        msg: "{{ listeners.stdout_lines | select('search', ':(80|443) ') | list }}"

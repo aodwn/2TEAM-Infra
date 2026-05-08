@@ -1,0 +1,302 @@
+# ==============================================================================
+# 11_setup-k8s-resources.yml
+# 목적: K8s 클러스터 초기 리소스 설정 + Helm으로 앱 배포
+#
+# 포함 작업:
+#   - namespace 생성 (prod, vault, monitoring, argocd)
+#   - Harbor imagePullSecret 생성
+#   - Helm repo 등록
+#   - 오픈소스 이미지 Harbor 업로드
+#   - helm install (hometax 앱)
+#
+# 실행 대상: automation (Control Plane)
+# 선행 조건: K8s 클러스터 구성 완료, Harbor 설치 완료
+# ==============================================================================
+- hosts: automation
+  become: no
+  vars:
+    repo_dir: "/home/ubuntu/2TEAM-Infra"
+    harbor_ip: "{{ hostvars['harbor-01']['ansible_host'] }}"
+
+  tasks:
+    # ── 1. namespace 생성 ────────────────────────────────────────────────
+    - name: namespace 생성
+      command: kubectl apply -f {{ repo_dir }}/k8s/cluster/namespaces.yaml
+      register: ns_result
+
+    - name: namespace 결과 출력
+      debug:
+        msg: "{{ ns_result.stdout }}"
+
+    # ── 1.5. local-path-provisioner 설치 (StorageClass) ──────────────────
+    - name: local-path StorageClass 존재 확인
+      command: kubectl get storageclass local-path
+      register: sc_check
+      failed_when: false
+      changed_when: false
+
+    - name: local-path-provisioner 설치
+      command: kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.27/deploy/local-path-storage.yaml
+      when: sc_check.rc != 0
+
+    # ── 1.6. metrics-server 설치 (HPA 필수) ────────────────────────────
+    - name: metrics-server 존재 확인
+      command: kubectl get deployment metrics-server -n kube-system
+      register: metrics_check
+      failed_when: false
+      changed_when: false
+
+    - name: metrics-server 설치
+      command: kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+      when: metrics_check.rc != 0
+
+    - name: metrics-server TLS 우회 패치 (온프레미스 자체 서명 인증서 환경)
+      command: >
+        kubectl patch deployment metrics-server -n kube-system
+        --type=json
+        -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+      when: metrics_check.rc != 0
+
+    - name: metrics-server 준비 대기
+      command: kubectl rollout status deployment/metrics-server -n kube-system
+      when: metrics_check.rc != 0
+
+    # ── app-secret 생성 ──────────────────────────────────────────────────
+    - name: app-secret 생성 (prod)
+      shell: >
+        kubectl create secret generic app-secret
+        --from-literal=DB_USERNAME={{ db_user }}
+        --from-literal=DB_PASSWORD={{ db_password }}
+        -n prod
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    # ── 2. imagePullSecret 생성 ──────────────────────────────────────────
+    - name: imagePullSecret 생성 (prod)
+      shell: >
+        kubectl create secret docker-registry harbor-secret
+        --docker-server={{ harbor_ip }}
+        --docker-username=admin
+        --docker-password={{ harbor_admin_password }}
+        -n prod
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    - name: imagePullSecret 생성 (vault)
+      shell: >
+        kubectl create secret docker-registry harbor-secret
+        --docker-server={{ harbor_ip }}
+        --docker-username=admin
+        --docker-password={{ harbor_admin_password }}
+        -n vault
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    - name: imagePullSecret 생성 (monitoring)
+      shell: >
+        kubectl create secret docker-registry harbor-secret
+        --docker-server={{ harbor_ip }}
+        --docker-username=admin
+        --docker-password={{ harbor_admin_password }}
+        -n monitoring
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    - name: imagePullSecret 생성 (argocd)
+      shell: >
+        kubectl create secret docker-registry harbor-secret
+        --docker-server={{ harbor_ip }}
+        --docker-username=admin
+        --docker-password={{ harbor_admin_password }}
+        -n argocd
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    # ── 3. Helm repo 등록 ────────────────────────────────────────────────
+    - name: Helm repo 등록 (hashicorp)
+      command: helm repo add hashicorp https://helm.releases.hashicorp.com
+
+    - name: Helm repo 등록 (prometheus)
+      command: helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+
+    - name: Helm repo 등록 (argo)
+      command: helm repo add argo https://argoproj.github.io/argo-helm
+
+    - name: Helm repo update
+      command: helm repo update
+
+    # ── 4. 오픈소스 이미지 Harbor 업로드 ────────────────────────────────
+    - name: Harbor 이미지 업로드 스크립트 실행
+      environment:
+        HARBOR_IP: "{{ harbor_ip }}"
+        HARBOR_PASSWORD: "{{ harbor_admin_password }}"
+      command: bash {{ repo_dir }}/k8s/scripts/push-images-to-harbor.sh
+      register: push_result
+
+    - name: 이미지 업로드 결과 출력
+      debug:
+        msg: "{{ push_result.stdout_lines }}"
+
+    # ── 5. hometax 앱 배포 ───────────────────────────────────────────────
+    - name: 기존 hometax values.yaml 삭제
+      file:
+        path: "{{ repo_dir }}/k8s/charts/hometax/values.yaml"
+        state: absent
+
+    - name: hometax Helm용 values.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/charts/hometax/values.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/charts/hometax/values.yaml"
+
+    - name: hometax Helm용 image-tags.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/charts/hometax/image-tags.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/charts/hometax/image-tags.yaml"
+
+    - name: hometax Helm용 values-dr.yaml 생성 (ECR URL 주입)
+      template:
+        src: "{{ repo_dir }}/k8s/charts/hometax/values-dr.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/charts/hometax/values-dr.yaml"
+
+    - name: hometax Helm 설치 (이미 있으면 upgrade)
+      # values.yaml (Ansible 렌더, 인프라 변수) + image-tags.yaml (CI 관리, 이미지 태그) 병합
+      command: >
+        helm upgrade --install hometax {{ repo_dir }}/k8s/charts/hometax
+        -f {{ repo_dir }}/k8s/charts/hometax/values.yaml
+        -f {{ repo_dir }}/k8s/charts/hometax/image-tags.yaml
+        -n prod
+        --timeout 5m
+      register: helm_result
+
+    # ── 8. ArgoCD 설치 ──────────────────────────────────────────────────
+    - name: 기존 argocd values.yaml 삭제
+      file:
+        path: "{{ repo_dir }}/k8s/argocd/values.yaml"
+        state: absent
+
+    - name: ArgoCD Helm용 values.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/argocd/values.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/argocd/values.yaml"
+
+    - name: ArgoCD Helm 설치 (이미 있으면 upgrade)
+      command: >
+        helm upgrade --install argocd argo/argo-cd
+        -f {{ repo_dir }}/k8s/argocd/values.yaml
+        -n argocd
+        --version 5.51.6
+        --wait
+        --timeout 5m
+      register: argocd_result
+
+    - name: ArgoCD 결과 출력
+      debug:
+        msg: "{{ argocd_result.stdout }}"
+
+    # ── 6.5. ArgoCD Git 레포 자격증명 등록 ──────────────────────────────
+    # Private 레포 접근을 위한 Secret 생성
+    # argocd.argoproj.io/secret-type=repository 라벨이 있어야 ArgoCD가 인식
+    - name: ArgoCD Git Repository Secret 생성
+      shell: |
+        kubectl create secret generic 2team-infra-repo \
+          --from-literal=type=git \
+          --from-literal=url=https://github.com/2Team-Sessac/2TEAM-Infra \
+          --from-literal=username={{ argocd_username }} \
+          --from-literal=password={{ argocd_pat }} \
+          -n argocd \
+          --dry-run=client -o yaml | \
+        kubectl apply -f -
+      register: repo_secret_result
+      when: argocd_username is defined and argocd_pat is defined
+
+    - name: Repository Secret에 ArgoCD 라벨 추가
+      command: >
+        kubectl label secret 2team-infra-repo
+        argocd.argoproj.io/secret-type=repository
+        -n argocd --overwrite
+      when: argocd_username is defined and argocd_pat is defined
+
+    - name: Repository Secret 결과 출력
+      debug:
+        msg: "{{ repo_secret_result.stdout }}"
+      when: argocd_username is defined and argocd_pat is defined
+
+    - name: ArgoCD GitHub Webhook Secret 등록
+      shell: |
+        kubectl -n argocd patch secret argocd-secret \
+          -p '{"stringData": {"webhook.github.secret": "{{ argocd_webhook_secret }}"}}'
+      when: argocd_webhook_secret is defined
+
+    # ── 9. Vault 설치 ───────────────────────────────────────────────────
+    - name: 기존 vault values.yaml 삭제
+      file:
+        path: "{{ repo_dir }}/k8s/vault/values.yaml"
+        state: absent
+
+    - name: Vault Helm용 values.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/vault/values.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/vault/values.yaml"
+
+    - name: Vault Helm 설치 (이미 있으면 upgrade)
+      command: >
+        helm upgrade --install vault hashicorp/vault
+        -f {{ repo_dir }}/k8s/vault/values.yaml
+        -n vault
+        --wait
+        --timeout 5m
+      register: vault_result
+
+    - name: Vault 설치 결과 출력
+      debug:
+        msg: "{{ vault_result.stdout }}"
+
+    # ── 10. hometax values 렌더링 후 git push ──────────────────────────────
+    # 모니터링 values(loki, blackbox)는 14_deploy-monitoring-stack.yml 에서 처리
+    - name: hometax values 파일 git push (ArgoCD GitOps 소스)
+      shell: |
+        set -e
+        cd {{ repo_dir }}
+        git config user.email "ansible@automation"
+        git config user.name "Ansible"
+        # 원격 최신 상태 반영 — 로컬이 stale 이어도 rebase 로 따라가기 (non-fast-forward 회피)
+        git fetch origin develop
+        git checkout develop 2>/dev/null || git checkout -B develop origin/develop
+        # tracked-modified auto-generated 파일(hosts.ini, kubespray-hosts.yaml, image-tags.yaml)
+        # 은 autostash 로 잠시 보관 후 rebase 종료 시 복원
+        git rebase --autostash origin/develop
+        git add k8s/charts/hometax/values.yaml
+        git diff --cached --quiet || git commit -m "chore: render hometax helm values via ansible template"
+        git push https://{{ argocd_username }}:{{ argocd_pat }}@github.com/2Team-Sessac/2TEAM-Infra.git HEAD:develop
+      no_log: true
+      when: argocd_username is defined and argocd_pat is defined
+
+    # ── 7. ArgoCD Application 생성 ─────────────────────────────────────
+    - name: ArgoCD Application 생성
+      command: kubectl apply -f {{ repo_dir }}/k8s/argocd/application.yaml
+      register: app_result
+
+    - name: Application 생성 결과 출력
+      debug:
+        msg: "{{ app_result.stdout }}"
+
+    # ── 7.6. ArgoCD Ingress Application 생성 ──────────────────────────
+    - name: ArgoCD Ingress Application 생성
+      command: kubectl apply -f {{ repo_dir }}/k8s/argocd/ingress-apps.yaml
+      register: ingress_apps_result
+
+    - name: Ingress Application 생성 결과 출력
+      debug:
+        msg: "{{ ingress_apps_result.stdout }}"
+
+    # ── 8. 파드 상태 확인 ────────────────────────────────────────────────
+    - name: 파드 상태 확인
+      command: kubectl get pods -n prod
+      register: pods
+
+    - name: 파드 상태 출력
+      debug:
+        msg: "{{ pods.stdout }}"
+
+    - name: ArgoCD 파드 상태 확인
+      command: kubectl get pods -n argocd
+      register: argo_pods
+
+    - name: ArgoCD 파드 상태 출력
+      debug:
+        msg: "{{ argo_pods.stdout }}"

@@ -1,0 +1,103 @@
+# ==============================================================================
+# 14_deploy-monitoring-stack.yml
+# 목적: K8s 모니터링 스택 배포 (ArgoCD 경유)
+#
+# 포함 작업:
+#   - monitoring Helm values 렌더링 (loki, blackbox) + git push
+#   - ArgoCD Application 등록 (monitoring-stack, loki-stack, blackbox-exporter, monitoring-custom)
+#   - 커스텀 모니터링 리소스 적용 (ServiceMonitor, PrometheusRule)
+#
+# 실행 대상: automation (Control Plane)
+# 선행 조건: ArgoCD 설치 완료 (11_setup-k8s-resources.yml 실행 후)
+#
+# [대상 레이어] K8s 클러스터 내부
+#   K8s 노드(app-01, app-02, monitoring-01, cp-01)에 DaemonSet 방식으로 배포됨
+#   VM 레이어(db, proxy, bastion, storage)는 12_install-monitoring-agents.yml 담당
+#   → 두 파일의 대상 호스트가 겹치지 않으므로 Node Exporter 이중 실행 없음
+#
+# 주의: git push 태스크는 argocd_username, argocd_pat 필요
+#       실행 시 -e 옵션으로 전달
+#       예) ansible-playbook -i inventory/hosts.ini 14_deploy-monitoring-stack.yml \
+#               -e "argocd_username=<username>" -e "argocd_pat=<token>"
+# ==============================================================================
+- hosts: automation
+  become: no
+  vars:
+    repo_dir: "/home/ubuntu/2TEAM-Infra"
+
+  tasks:
+    # ── 1. 모니터링 Helm values 렌더링 ─────────────────────────────────────
+    - name: 기존 values.yaml 삭제
+      file:
+        path: "{{ repo_dir }}/k8s/monitoring/values.yaml"
+        state: absent
+
+    - name: values.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/monitoring/values.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/monitoring/values.yaml"
+
+    - name: 기존 loki-values.yaml 삭제
+      file:
+        path: "{{ repo_dir }}/k8s/monitoring/loki-values.yaml"
+        state: absent
+
+    - name: loki-values.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/monitoring/loki-values.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/monitoring/loki-values.yaml"
+
+    - name: 기존 blackbox-values.yaml 삭제
+      file:
+        path: "{{ repo_dir }}/k8s/monitoring/blackbox-values.yaml"
+        state: absent
+
+    - name: blackbox-values.yaml 생성
+      template:
+        src: "{{ repo_dir }}/k8s/monitoring/blackbox-values.yaml.j2"
+        dest: "{{ repo_dir }}/k8s/monitoring/blackbox-values.yaml"
+
+    # ── 2. 모니터링 values git push (ArgoCD GitOps 소스) ───────────────────
+    - name: 모니터링 values 파일 git push
+      shell: |
+        set -e
+        cd {{ repo_dir }}
+        git config user.email "ansible@automation"
+        git config user.name "Ansible"
+        git fetch origin develop
+        git checkout develop 2>/dev/null || git checkout -B develop origin/develop
+        git rebase --autostash origin/develop
+        git add k8s/monitoring/values.yaml \
+                k8s/monitoring/loki-values.yaml \
+                k8s/monitoring/blackbox-values.yaml
+        git diff --cached --quiet || git commit -m "chore: render monitoring helm values via ansible template"
+        git push https://{{ argocd_username }}:{{ argocd_pat }}@github.com/2Team-Sessac/2TEAM-Infra.git HEAD:develop
+      no_log: true
+      when: argocd_username is defined and argocd_pat is defined
+
+    # ── 3. ArgoCD Monitoring Applications 생성 ─────────────────────────────
+    # monitoring-stack (kube-prometheus-stack), loki-stack, blackbox-exporter, monitoring-custom
+    - name: ArgoCD Monitoring Applications 생성
+      command: kubectl apply -f {{ repo_dir }}/k8s/argocd/monitoring-apps.yaml
+      register: monitoring_apps_result
+
+    - name: Monitoring Applications 생성 결과 출력
+      debug:
+        msg: "{{ monitoring_apps_result.stdout }}"
+
+    # ── 4. 커스텀 모니터링 리소스 적용 ─────────────────────────────────────
+    - name: Backend ServiceMonitor 적용
+      command: kubectl apply -f {{ repo_dir }}/k8s/monitoring/custom/backend-servicemonitor.yaml
+      register: servicemonitor_result
+
+    - name: Backend ServiceMonitor 결과 출력
+      debug:
+        msg: "{{ servicemonitor_result.stdout }}"
+
+    - name: 트래픽 과부하 PrometheusRule 적용 (시나리오 1)
+      command: kubectl apply -f {{ repo_dir }}/k8s/monitoring/custom/traffic-overload-rules.yaml
+      register: prometheusrule_result
+
+    - name: PrometheusRule 결과 출력
+      debug:
+        msg: "{{ prometheusrule_result.stdout }}"

@@ -1,0 +1,5 @@
+# k8s/charts/hometax/Chart.yaml
+apiVersion: v2
+name: hometax
+description: 홈택스 프론트엔드 + 백엔드
+version: 1.0.0

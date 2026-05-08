@@ -1,0 +1,26 @@
+# k8s/monitoring/blackbox-values.yaml.j2
+image:
+  registry: "{{ harbor_ip }}"
+  repository: library/blackbox-exporter
+  tag: "v0.24.0"
+
+nodeSelector:
+  node-role.kubernetes.io/monitoring: "true"
+tolerations:
+  - key: "dedicated"
+    operator: "Equal"
+    value: "monitoring"
+    effect: "NoSchedule"
+
+serviceMonitor:
+  enabled: true
+  defaults:
+    labels:
+      release: prometheus
+  targets:
+    - name: haproxy-proxy-01
+      url: "http://{{ hostvars['proxy-01']['ansible_host'] }}"
+      module: http_2xx
+    - name: haproxy-proxy-02
+      url: "http://{{ hostvars['proxy-02']['ansible_host'] }}"
+      module: http_2xx

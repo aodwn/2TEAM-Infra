@@ -1,0 +1,83 @@
+# ============================================================
+# deploy-db-connection.yml — DB 연결 설정 배포 Playbook
+#
+# 실행 방법:
+#   ansible-playbook -i inventory.ini deploy-db-connection.yml
+#
+# 하는 일:
+#   1. 앱서버 2대에 application.properties 배포
+#   2. DB 연결 테스트
+#   3. Spring Boot 재시작
+# ============================================================
+
+---
+- name: 앱서버에 DB 연결 설정 배포
+  hosts: web          # inventory.ini의 [web] 그룹 — web-01, web-02 동시에 실행
+  become: yes         # sudo 권한으로 실행
+
+  tasks:
+
+    # ── 1. 설정 파일 디렉토리 생성 ──────────────────────────
+    - name: 앱 설정 디렉토리 생성
+      file:
+        path: "{{ config_dir }}"   # /home/ubuntu/app/config
+        state: directory           # 없으면 만들고 있으면 그대로
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    # ── 2. application.properties 배포 ──────────────────────
+    # 템플릿의 {{ }} 변수들이 group_vars/web.yml 값으로 채워져서 배포돼요
+    - name: application.properties 배포
+      template:
+        src: templates/application.properties.j2
+        dest: "{{ config_dir }}/application.properties"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      notify: Spring Boot 재시작   # 파일이 변경됐을 때만 재시작
+
+    # ── 3. PostgreSQL 클라이언트 설치 (연결 테스트용) ─────────
+    - name: PostgreSQL 클라이언트 설치
+      apt:
+        name: postgresql-client
+        state: present
+        update_cache: yes
+
+    # ── 4. DB 연결 테스트 ────────────────────────────────────
+    # 실제로 DB Primary에 접속해서 SELECT 1이 응답하면 연결 성공
+    - name: DB Primary 연결 테스트
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} \
+          -p {{ db_port }} \
+          -U {{ db_username }} \
+          -d {{ db_name }} \
+          -c "SELECT 1 AS connection_test;"
+      register: db_test      # 실행 결과를 변수에 저장
+      ignore_errors: yes     # 실패해도 다음 단계 계속 진행
+
+    # ── 5. 연결 결과 출력 ────────────────────────────────────
+    - name: DB 연결 결과 출력
+      debug:
+        msg: "{{ inventory_hostname }} → DB 연결 {{ ' 성공' if db_test.rc == 0 else ' 실패 (DB 설정 / 보안 그룹 확인)' }}"
+
+    # ── 6. 배포된 설정 파일 내용 확인 ───────────────────────
+    - name: 배포된 application.properties 확인
+      command: cat {{ config_dir }}/application.properties
+      register: config_content
+      changed_when: false    # 이 태스크는 파일을 바꾸지 않으므로 changed 표시 안 함
+
+    - name: 설정 파일 내용 출력
+      debug:
+        var: config_content.stdout_lines
+
+  # ── 핸들러 ────────────────────────────────────────────────
+  # notify로 호출됐을 때만 실행 (설정 파일이 실제로 변경됐을 때만 재시작)
+  handlers:
+    - name: Spring Boot 재시작
+      systemd:
+        name: "{{ spring_service_name }}"   # springboot
+        state: restarted
+        daemon_reload: yes
+      ignore_errors: yes

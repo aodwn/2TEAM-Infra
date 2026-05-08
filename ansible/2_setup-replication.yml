@@ -1,0 +1,182 @@
+---
+# ============================================================
+# 2_setup-replication.yml
+# Primary 설정 먼저 → Standby 복제 연결
+# 실행: ansible-playbook -i inventory.ini 2_setup-replication.yml
+# ============================================================
+
+# ────────────────────────────────────────────────────────────
+# PLAY 1. Primary 설정
+# ────────────────────────────────────────────────────────────
+- name: Primary 복제 설정
+  hosts: db_primary
+  become: yes
+
+  tasks:
+
+    # ── 1. postgresql.conf 복제 설정 ──────────────────────
+    # wal_level=replica: WAL에 복제에 필요한 정보 포함
+    # max_wal_senders=10: 복제 연결 최대 수 (Standby + DMS + pg_basebackup 여유)
+    # wal_keep_size=256MB: Standby가 늦게 받아도 WAL 보관
+    - name: postgresql.conf 복제 설정
+      blockinfile:
+        path: /etc/postgresql/{{ postgresql_version }}/main/postgresql.conf
+        marker: "# {mark} ANSIBLE MANAGED - REPLICATION SETTINGS"
+        block: |
+          listen_addresses = '*'
+          wal_level = {{ postgresql_wal_level | default('replica') }}
+          max_wal_senders = 10
+          max_replication_slots = 10
+          wal_keep_size = 256MB
+          archive_mode = on
+          archive_command = 'aws s3 cp %p s3://{{ s3_bucket }}/{{ s3_wal_prefix }}/%f'
+          archive_timeout = {{ archive_timeout }}
+
+    # ── 2. pg_hba.conf 복제 접근 허용 ─────────────────────
+    - name: pg_hba.conf 배포
+      template:
+        src: templates/pg_hba.conf.j2
+        dest: /etc/postgresql/{{ postgresql_version }}/main/pg_hba.conf
+        owner: postgres
+        group: postgres
+        mode: '0640'
+
+    # ── 3. 계정 + DB 생성 ──────────────────────────────────
+    - name: PostgreSQL 재시작 (설정 반영)
+      systemd:
+        name: postgresql
+        state: restarted
+
+    - name: replicator 계정 생성
+      become_user: postgres
+      postgresql_user:
+        name: "{{ db_replication_user }}"
+        password: "{{ db_replication_password }}"
+        role_attr_flags: REPLICATION,LOGIN
+        state: present
+
+    - name: hometax DB 생성
+      become_user: postgres
+      postgresql_db:
+        name: "{{ db_name }}"
+        state: present
+
+    - name: hometax 유저 생성
+      become_user: postgres
+      postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+        state: present
+
+    - name: hometax DB 권한 부여
+      become_user: postgres
+      postgresql_privs:
+        db: "{{ db_name }}"
+        role: "{{ db_user }}"
+        type: database
+        privs: ALL
+        state: present
+
+    - name: public 스키마 권한 부여
+      become_user: postgres
+      postgresql_privs:
+        db: "{{ db_name }}"
+        role: "{{ db_user }}"
+        type: schema
+        objs: public
+        privs: ALL
+        state: present
+
+    # ── DMS CDC 연동: hometax 유저 REPLICATION 속성 부여 ──
+    # DMS logical replication은 REPLICATION 권한 필요
+    - name: hometax 유저 REPLICATION 속성 부여 (DMS CDC용)
+      become_user: postgres
+      shell: psql -c "ALTER USER {{ db_user }} REPLICATION;"
+
+    # ── 4. Primary 상태 확인 ──────────────────────────────
+    - name: Primary listen 확인
+      shell: sudo -u postgres psql -c "SHOW listen_addresses;"
+      register: listen_result
+
+    - name: listen_addresses 출력
+      debug:
+        msg: "{{ listen_result.stdout_lines }}"
+
+
+# ────────────────────────────────────────────────────────────
+# PLAY 2. Standby 설정
+# ────────────────────────────────────────────────────────────
+- name: Standby 복제 설정
+  hosts: db_standby
+  become: yes
+
+  tasks:
+
+    # ── 1. PostgreSQL 중지 + 기존 데이터 삭제 ─────────────
+    # pg_basebackup으로 Primary 데이터를 덮어쓸 거라서 기존 데이터 삭제 필요
+    - name: PostgreSQL 중지
+      systemd:
+        name: postgresql
+        state: stopped
+
+    - name: 기존 데이터 디렉토리 삭제
+      file:
+        path: /var/lib/postgresql/{{ postgresql_version }}/main
+        state: absent
+
+    # ── 2. pg_basebackup 실행 (핵심) ──────────────────────
+    # Primary 데이터를 통째로 복사
+    # -R 옵션: 복제 설정 파일(standby.signal, postgresql.auto.conf) 자동 생성
+    - name: pg_basebackup 실행 (Primary → Standby 데이터 복사)
+      become_user: postgres
+      shell: |
+        PGPASSWORD="{{ db_replication_password }}" pg_basebackup \
+          -h {{ db_primary_ip }} \
+          -U {{ db_replication_user }} \
+          -D /var/lib/postgresql/{{ postgresql_version }}/main \
+          -P -Xs -R
+      register: basebackup_result
+      no_log: true
+
+    - name: pg_basebackup 결과 출력
+      debug:
+        msg: "{{ basebackup_result.stdout_lines }}"
+
+    # ── 3. Standby 시작 ────────────────────────────────────
+    - name: Standby PostgreSQL 시작
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    # ── 4. Standby 읽기 전용 확인 ─────────────────────────
+    # pg_is_in_recovery()가 t(true)면 Standby 모드 정상
+    - name: Standby 읽기 전용 모드 확인
+      shell: sudo -u postgres psql -c "SELECT pg_is_in_recovery();"
+      register: recovery_result
+
+    - name: 읽기 전용 상태 출력
+      debug:
+        msg: "{{ recovery_result.stdout_lines }}"
+
+
+# ────────────────────────────────────────────────────────────
+# PLAY 3. Primary에서 복제 상태 최종 확인
+# ────────────────────────────────────────────────────────────
+- name: 복제 상태 확인 (Primary에서)
+  hosts: db_primary
+  become: yes
+
+  tasks:
+
+    - name: 복제 스트리밍 상태 확인
+      shell: sudo -u postgres psql -c "SELECT client_addr, state, sent_lsn, replay_lsn, sync_state FROM pg_stat_replication;"
+      register: replication_status
+
+    - name: 복제 상태 출력
+      debug:
+        msg: "{{ replication_status.stdout_lines }}"
+
+    - name: 복제 성공 여부 판단
+      debug:
+        msg: "{{ '[SUCCESS] 복제 성공 (streaming 상태)' if 'streaming' in replication_status.stdout else '[FAIL] 복제 실패 - 상태 확인 필요' }}"

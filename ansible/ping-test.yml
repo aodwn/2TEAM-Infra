@@ -1,0 +1,12 @@
+---
+# ============================================================
+# ping-test.yml — 서버 연결 테스트 (배포 전 항상 먼저 실행)
+# 실행: ansible-playbook -i inventory.ini ping-test.yml
+# ============================================================
+- name: 전체 서버 연결 테스트
+  hosts: all
+  gather_facts: no
+
+  tasks:
+    - name: Ping 테스트
+      ping:

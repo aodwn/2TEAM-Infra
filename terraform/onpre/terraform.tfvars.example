@@ -1,0 +1,48 @@
+# ==============================================================================
+# terraform.tfvars.example
+# Project  : Hybrid Cloud DR - NTS Hometax Modernization Demo
+# Purpose  : Example variable overrides – copy to terraform.tfvars and fill in.
+#            DO NOT commit terraform.tfvars to source control.
+# ==============================================================================
+
+# ── General ───────────────────────────────────────────────────────────────────
+project     = "Hybrid-Cloud-DR"
+environment = "OnPrem-Demo"
+aws_region  = "ap-northeast-2"
+
+# ── Security ──────────────────────────────────────────────────────────────────
+# Replace with your actual public IP(s) before running terraform apply.
+admin_ssh_cidrs = ["1.2.3.4/32"]
+
+# ── EC2 Key Pair ──────────────────────────────────────────────────────────────
+key_pair_name = "hybrid-cloud-dr-key"
+
+# ── AMI ───────────────────────────────────────────────────────────────────────
+# Amazon Linux 2023 – ap-northeast-2 (verify latest via AWS console / CLI)
+ami_id = "ami-0c9c942bd7bf113a2"
+
+# ── Instance types ────────────────────────────────────────────────────────────
+proxy_instance_type      = "t3.medium"
+bastion_instance_type    = "t3.small"
+web_instance_type        = "t3.medium"
+db_instance_type         = "t3.large"
+monitoring_instance_type = "t3.medium"
+storage_instance_type    = "t3.large"
+
+# ── Network CIDRs (defaults should be fine; change only if there is a conflict) ─
+vpc_cidr                  = "10.0.0.0/8"
+vpc_secondary_cidr        = "10.10.0.0/16"
+proxy_a_subnet_cidr       = "10.0.1.0/24"
+proxy_c_subnet_cidr       = "10.0.3.0/24"
+bastion_subnet_cidr       = "10.0.2.0/24"
+web_a_subnet_cidr         = "10.0.10.0/24"
+web_c_subnet_cidr         = "10.0.11.0/24"
+db_a_subnet_cidr          = "10.0.20.0/24"
+db_c_subnet_cidr          = "10.0.21.0/24"
+monitoring_subnet_cidr    = "10.0.30.0/24"
+storage_subnet_cidr       = "10.0.40.0/24"
+control_plane_subnet_cidr = "10.10.0.0/24"
+
+# ── GitHub ────────────────────────────────────────────────────────────────────
+# repo 권한 PAT — git clone 인증용 (terraform.tfvars에만 입력, 절대 커밋 금지)
+github_token = "ghp_..."

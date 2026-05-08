@@ -1,0 +1,187 @@
+---
+# ============================================================
+# rds-init.yml
+# 대상: automation-01 (RDS에 원격으로 psql 실행)
+# 목적: RDS 생성 직후 앱/복제에 필요한 계정·DB 초기 설정
+#
+# 실행 전 확인:
+#   1. all.yml의 rds_endpoint TODO → 실제 엔드포인트로 교체
+#   2. all.yml의 rds_password TODO → 실제 RDS 마스터 비밀번호로 교체
+#   3. automation-01에서 RDS 포트(5432) 통신 가능 여부 확인
+#      (VPC Peering or 보안그룹 인바운드 허용)
+#
+# 실행:
+#   ansible-playbook -i inventory/hosts.ini rds-init.yml
+# ============================================================
+
+- name: RDS 초기 설정 (계정 · DB · 복제 권한)
+  hosts: automation
+  become: no
+
+  vars:
+    # psql이 RDS에 원격 접속할 때 사용하는 환경변수
+    pg_env:
+      PGPASSWORD: "{{ rds_password }}"
+
+  tasks:
+
+    # ── 사전 확인 ──────────────────────────────────────────
+    - name: "[PRE] PostgreSQL 클라이언트 설치 확인"
+      command: which psql
+      register: psql_check
+      ignore_errors: yes
+
+    - name: "[PRE] psql 없으면 설치"
+      apt:
+        name: postgresql-client
+        state: present
+        update_cache: yes
+      become: yes
+      when: psql_check.rc != 0
+
+    - name: "[PRE] RDS 포트 연결 확인"
+      wait_for:
+        host: "{{ rds_endpoint }}"
+        port: "{{ rds_port }}"
+        timeout: 10
+      register: rds_port_check
+
+    - debug:
+        msg: "RDS {{ rds_endpoint }}:{{ rds_port }} 연결 확인 완료"
+
+    # ── 1. hometax_db 생성 ─────────────────────────────────
+    - name: "[STEP 1] hometax_db 생성"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -tc "SELECT 1 FROM pg_database WHERE datname='{{ db_name }}';" \
+        | grep -q 1 || \
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -c "CREATE DATABASE {{ db_name }};"
+      environment: "{{ pg_env }}"
+      register: create_db
+
+    - debug:
+        msg: "hometax_db 생성 완료 (이미 존재하면 skip)"
+
+    # ── 2. hometax 앱 계정 생성 ────────────────────────────
+    - name: "[STEP 2] hometax 유저 생성"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -c "DO \$\$
+              BEGIN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{{ db_user }}') THEN
+                  CREATE ROLE {{ db_user }} LOGIN PASSWORD '{{ db_password }}';
+                END IF;
+              END \$\$;"
+      environment: "{{ pg_env }}"
+
+    - name: "[STEP 2] hometax 유저 → hometax_db 권한 부여"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -c "GRANT ALL PRIVILEGES ON DATABASE {{ db_name }} TO {{ db_user }};"
+      environment: "{{ pg_env }}"
+
+    - name: "[STEP 2] hometax 유저 → public 스키마 권한 부여"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d "{{ db_name }}" \
+          -c "GRANT ALL ON SCHEMA public TO {{ db_user }};"
+      environment: "{{ pg_env }}"
+
+    - debug:
+        msg: "hometax 유저 생성 및 권한 부여 완료"
+
+    # ── 3. replicator 계정 생성 (RDS 전용 방식) ───────────
+    # ※ 일반 PG: CREATE ROLE replicator REPLICATION LOGIN
+    #   RDS는 superuser 없어서 REPLICATION 속성 직접 부여 불가
+    #   → rds_replication 그룹을 GRANT 해야 함
+    - name: "[STEP 3] replicator 유저 생성"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -c "DO \$\$
+              BEGIN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{{ db_replication_user }}') THEN
+                  CREATE ROLE {{ db_replication_user }} LOGIN PASSWORD '{{ db_replication_password }}';
+                END IF;
+              END \$\$;"
+      environment: "{{ pg_env }}"
+
+    - name: "[STEP 3] replicator → rds_replication 권한 부여 (RDS 전용)"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -c "GRANT rds_replication TO {{ db_replication_user }};"
+      environment: "{{ pg_env }}"
+
+    - debug:
+        msg: "replicator 유저 생성 완료 (rds_replication 권한 부여)"
+
+    # ── 4. 최종 확인 ───────────────────────────────────────
+    - name: "[STEP 4] 생성된 유저 목록 확인"
+      shell: |
+        psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ rds_user }} \
+          -d postgres \
+          -c "\du"
+      environment: "{{ pg_env }}"
+      register: user_list
+
+    - debug:
+        msg: "{{ user_list.stdout_lines }}"
+
+    - name: "[STEP 4] hometax 유저로 DB 연결 확인"
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ rds_endpoint }} \
+          -p {{ rds_port }} \
+          -U {{ db_user }} \
+          -d {{ db_name }} \
+          -c "SELECT current_user, current_database();"
+      register: app_conn
+
+    - debug:
+        msg: "{{ app_conn.stdout_lines }}"
+
+    - name: "RDS 초기 설정 완료"
+      debug:
+        msg:
+          - "================================================"
+          - " RDS 초기 설정 완료"
+          - ""
+          - "  STEP 1. hometax_db 생성"
+          - "  STEP 2. hometax 유저 생성 + 권한 부여"
+          - "  STEP 3. replicator 유저 생성 (rds_replication)"
+          - "  STEP 4. 연결 확인"
+          - ""
+          - " 다음 단계:"
+          - "  → ansible-playbook 6_restore-to-rds.yml  (데이터 복구)"
+          - "  → ansible-playbook 14_failback-db.yml     (Failback)"
+          - "================================================"

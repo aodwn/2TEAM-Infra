@@ -1,0 +1,113 @@
+---
+# ============================================================
+# 1_install-postgresql.yml
+# Primary + Standby 둘 다 실행
+# PostgreSQL 14 설치 + 타임존 KST + 로그 설정
+# 실행: ansible-playbook -i inventory.ini 1_install-postgresql.yml
+# ============================================================
+
+- name: PostgreSQL {{ postgresql_version }} 설치 (Primary + Standby 공통)
+  hosts: db
+  become: yes
+
+  tasks:
+
+    # ── 1. 타임존 KST 설정 ─────────────────────────────────
+    # 로그 시간이 UTC면 한국 시간이랑 9시간 차이남 → KST로 맞춰둬야 장애 분석 편함
+    - name: 타임존 KST 설정
+      timezone:
+        name: Asia/Seoul
+
+    # ── 2. 기본 패키지 설치 ────────────────────────────────
+    # lsb-release: lsb_release 명령어 필요 (저장소 추가 시 사용)
+    # python3-psycopg2: Ansible PostgreSQL 모듈 의존성
+    # net-tools: ss, netstat 등 네트워크 확인 명령어
+    # unzip: 파일 압축 해제
+    - name: 기본 패키지 설치
+      apt:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - python3-psycopg2
+          - net-tools
+          - unzip
+        state: present
+        update_cache: yes
+
+    # ── 3. PostgreSQL 공식 저장소 추가 ─────────────────────
+    # Ubuntu 기본 apt에는 PostgreSQL 14가 들어있음 → 공식 저장소 추가해야 16 설치 가능
+    - name: PostgreSQL GPG 키 추가
+      shell: |
+        curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | \
+        gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg
+      args:
+        creates: /etc/apt/trusted.gpg.d/postgresql.gpg
+
+    - name: PostgreSQL apt 저장소 추가
+      shell: |
+        echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list
+      args:
+        creates: /etc/apt/sources.list.d/pgdg.list
+
+    # ── 4. PostgreSQL {{ postgresql_version }} 설치 ───────────────
+    - name: apt 업데이트
+      apt:
+        update_cache: yes
+
+    - name: PostgreSQL {{ postgresql_version }} 이전 버전 제거 (충돌 방지)
+      apt:
+        name: postgresql-{{ postgresql_version }}
+        state: absent
+      ignore_errors: yes
+
+    - name: PostgreSQL {{ postgresql_version }} 설치
+      apt:
+        name: postgresql-{{ postgresql_version }}
+        state: present
+
+    # ── 5. 클러스터 초기화 확인 ────────────────────────────
+    - name: PostgreSQL 클러스터 존재 확인
+      stat:
+        path: /etc/postgresql/{{ postgresql_version }}/main/postgresql.conf
+      register: pg_conf
+
+    - name: PostgreSQL 클러스터 초기화 (없을 경우)
+      shell: pg_createcluster {{ postgresql_version }} main --start
+      when: not pg_conf.stat.exists
+
+    # ── 6. 포트 고정 ───────────────────────────────────────
+    - name: PostgreSQL 포트 설정
+      lineinfile:
+        path: /etc/postgresql/{{ postgresql_version }}/main/postgresql.conf
+        regexp: '^#?port\s*='
+        line: 'port = {{ db_primary_port }}'
+
+    # ── 7. 로그 설정 ───────────────────────────────────────
+    - name: PostgreSQL 로그 설정
+      blockinfile:
+        path: /etc/postgresql/{{ postgresql_version }}/main/postgresql.conf
+        marker: "# {mark} ANSIBLE MANAGED - LOG SETTINGS"
+        block: |
+          log_connections = on
+          log_disconnections = on
+          log_min_duration_statement = 1000
+          log_timezone = 'Asia/Seoul'
+
+    # ── 8. PostgreSQL 시작 + 자동 시작 등록 ───────────────
+    - name: PostgreSQL 시작 및 자동 시작 등록
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    # ── 9. 설치 확인 ───────────────────────────────────────
+    - name: PostgreSQL 정상 동작 확인
+      shell: sudo -u postgres psql -c "SELECT version();"
+      register: pg_version
+
+    - name: PostgreSQL 버전 출력
+      debug:
+        msg: "{{ pg_version.stdout_lines[0] }}"

@@ -1,0 +1,199 @@
+# ────────────────────────────────────────────────────────────
+# k8s/argocd/monitoring-apps.yaml
+# 목적: K8s 클러스터 내 모니터링 스택(Prometheus, Loki, Blackbox)을 ArgoCD로 자동 배포
+# ────────────────────────────────────────────────────────────
+
+# 1. Kube-Prometheus-Stack (메트릭 수집 및 대시보드)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring-stack
+  namespace: argocd
+  labels:
+    app: prometheus
+    env: monitoring
+spec:
+  project: default
+  # 다중 소스(Multiple Sources) 활용: 
+  # 공식 Helm 차트를 기반으로 하되, 설정(Values)은 우리 Git 레포지토리의 것을 덮어씌움
+  sources:
+    # Source 1: 공식 Prometheus Community Helm Repository
+    - repoURL: 'https://prometheus-community.github.io/helm-charts'
+      chart: kube-prometheus-stack
+      targetRevision: 51.2.0 # 차트 버전 고정 (안정성)
+      helm:
+        valueFiles:
+          # Source 2(우리 Git)에서 가져온 values.yaml을 적용
+          - $values/k8s/monitoring/values.yaml
+
+    # Source 2: 우리의 설정이 담긴 Git 저장소 참조
+    - repoURL: 'https://github.com/2Team-Sessac/2TEAM-Infra.git'
+      targetRevision: develop # 테스트 시에는 작업 브랜치명으로 변경 가능
+      ref: values # Source 1에서 $values 라는 이름으로 참조할 수 있도록 변수 할당
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring # 배포될 네임스페이스
+
+  ignoreDifferences:
+    # webhook caBundle은 cert-manager/operator가 자동 갱신 — 전체 인덱스 무시
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      name: monitoring-stack-kube-prom-admission
+      jqPathExpressions:
+        - .webhooks[].clientConfig.caBundle
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      name: monitoring-stack-kube-prom-admission
+      jqPathExpressions:
+        - .webhooks[].clientConfig.caBundle
+    # Helm SSA가 주입하는 meta.helm.sh 어노테이션 무시
+    - group: apps
+      kind: DaemonSet
+      name: monitoring-stack-prometheus-node-exporter
+      jqPathExpressions:
+        - .metadata.annotations["meta.helm.sh/release-name"]
+        - .metadata.annotations["meta.helm.sh/release-namespace"]
+        - .metadata.annotations["deprecated.daemonset.template.generation"]
+    - group: apps
+      kind: Deployment
+      name: monitoring-stack-grafana
+      jqPathExpressions:
+        - .metadata.annotations["meta.helm.sh/release-name"]
+        - .metadata.annotations["meta.helm.sh/release-namespace"]
+    - group: apps
+      kind: Deployment
+      name: monitoring-stack-kube-state-metrics
+      jqPathExpressions:
+        - .metadata.annotations["meta.helm.sh/release-name"]
+        - .metadata.annotations["meta.helm.sh/release-namespace"]
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true # CRD 갱신 시 용량 초과 에러 방지
+
+---
+# 2. Loki-Stack (로그 수집)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: loki-stack
+  namespace: argocd
+  labels:
+    app: loki
+    env: monitoring
+spec:
+  project: default
+  sources:
+    # Source 1: 공식 Grafana Helm Repository
+    - repoURL: 'https://grafana.github.io/helm-charts'
+      chart: loki-stack
+      targetRevision: 2.9.11
+      helm:
+        valueFiles:
+          - $values/k8s/monitoring/loki-values.yaml
+
+    # Source 2: 설정 저장소
+    - repoURL: 'https://github.com/2Team-Sessac/2TEAM-Infra.git'
+      targetRevision: develop # 테스트 시에는 작업 브랜치 명으로 변경 가능
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+
+  ignoreDifferences:
+    - group: apps
+      kind: StatefulSet
+      name: loki-stack
+      jqPathExpressions:
+        - .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]
+    - group: apps
+      kind: DaemonSet
+      name: loki-stack-promtail
+      jqPathExpressions:
+        - .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]
+        - .metadata.annotations["deprecated.daemonset.template.generation"]
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+
+---
+# 3. Prometheus-Blackbox-Exporter (엔드포인트 헬스체크)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: blackbox-exporter
+  namespace: argocd
+  labels:
+    app: blackbox
+    env: monitoring
+spec:
+  project: default
+  sources:
+    # Source 1: 공식 Prometheus Community Helm Repository
+    - repoURL: 'https://prometheus-community.github.io/helm-charts'
+      chart: prometheus-blackbox-exporter
+      targetRevision: 8.2.0
+      helm:
+        valueFiles:
+          - $values/k8s/monitoring/blackbox-values.yaml
+
+    # Source 2: 설정 저장소
+    - repoURL: 'https://github.com/2Team-Sessac/2TEAM-Infra.git'
+      targetRevision: develop # 테스트 시에는 작업 브랜치 명으로 변경 가능
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+
+---
+# 4. Custom Monitoring Resources (ServiceMonitor, PrometheusRule 등)
+# kube-prometheus-stack이 배포된 후 추가로 apply 되는 커스텀 리소스들을 관리
+# (backend-servicemonitor, 향후 PrometheusRule 등)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring-custom
+  namespace: argocd
+  labels:
+    app: monitoring-custom
+    env: monitoring
+spec:
+  project: default
+  source:
+    repoURL: 'https://github.com/2Team-Sessac/2TEAM-Infra.git'
+    targetRevision: develop # 테스트 시에는 작업 브랜치명으로 변경 가능
+    path: k8s/monitoring/custom
+    directory:
+      recurse: true
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

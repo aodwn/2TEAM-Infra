@@ -1,0 +1,74 @@
+---
+# ============================================================
+# 4_deploy-app-config.yml
+# 앱서버에만 실행
+# application.yml 배포 + DB 연결 확인 + Spring Boot 재시작
+# 실행: ansible-playbook -i inventory.ini 4_deploy-app-config.yml
+# ============================================================
+
+- name: 앱서버 DB 연결 설정 배포
+  hosts: app
+  become: yes
+
+  tasks:
+
+    # ── 1. 설정 디렉토리 생성 ──────────────────────────────
+    - name: 앱 설정 디렉토리 생성
+      file:
+        path: "{{ config_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    # ── 2. application.yml 배포 ────────────────────────────
+    # {{ }} 변수가 실제 값으로 채워져서 배포됨
+    - name: application.yml 배포
+      template:
+        src: templates/application.yml.j2
+        dest: "{{ config_dir }}/application.yml"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      notify: Spring Boot 재시작
+
+    # ── 3. PostgreSQL 클라이언트 설치 ─────────────────────
+    - name: PostgreSQL 클라이언트 설치
+      apt:
+        name: postgresql-client
+        state: present
+        update_cache: yes
+
+    # ── 4. DB 연결 테스트 ──────────────────────────────────
+    - name: DB Primary 연결 테스트
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_primary_ip }} \
+          -p {{ db_primary_port }} \
+          -U {{ db_user }} \
+          -d {{ db_name }} \
+          -c "SELECT 1 AS connection_test;"
+      register: db_test
+      ignore_errors: yes
+
+    - name: DB 연결 결과 출력
+      debug:
+        msg: "{{ inventory_hostname }} → DB 연결 {{ '✅ 성공' if db_test.rc == 0 else '❌ 실패' }}"
+
+    # ── 5. 배포된 설정 파일 확인 ──────────────────────────
+    - name: 배포된 application.yml 확인
+      command: cat {{ config_dir }}/application.yml
+      register: config_content
+      changed_when: false
+
+    - name: 설정 파일 내용 출력
+      debug:
+        var: config_content.stdout_lines
+
+  handlers:
+    - name: Spring Boot 재시작
+      systemd:
+        name: "{{ spring_service_name }}"
+        state: restarted
+        daemon_reload: yes
+      ignore_errors: yes

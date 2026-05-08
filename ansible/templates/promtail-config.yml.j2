@@ -1,0 +1,53 @@
+# ==============================================================================
+# Promtail 설정 템플릿 (Jinja2)
+# ==============================================================================
+# 역할: 이 서버(VM)에서 발생하는 로그 파일들을 읽어서 중앙 Loki 서버로 푸시(전송)합니다.
+# Ansible 변수(`inventory_hostname`, `group_names`, `loki_url`)를 주입받아 동적으로 생성됩니다.
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+# positions 파일은 Promtail이 어디까지 로그를 읽어서 전송했는지를 기억하는 파일입니다.
+# 서버 재시작 시 중복 전송을 방지합니다.
+positions:
+  filename: /tmp/positions.yaml
+
+# 데이터를 전송할 중앙 Loki 서버 주소 (ansible playbook에서 주입됨)
+clients:
+  - url: {{ loki_url }}
+
+scrape_configs:
+  # 1. 공통 시스템 로그 수집: 모든 노드(bastion, db, proxy, storage) 공통 적용
+  - job_name: system
+    static_configs:
+    - targets:
+        - localhost
+      labels:
+        job: varlogs
+        host: {{ inventory_hostname }} # 예: db-01, proxy-01 등 인벤토리 호스트명
+        __path__: /var/log/*log       # syslog, auth.log 등 모든 기본 로그 파일 지정
+
+# 2. HAProxy 로그 수집: 현재 노드가 'proxy' 그룹에 속할 경우에만 이 설정 블록이 추가됩니다.
+{% if 'proxy' in group_names %}
+  - job_name: haproxy
+    static_configs:
+    - targets:
+        - localhost
+      labels:
+        job: haproxy
+        host: {{ inventory_hostname }}
+        __path__: /var/log/haproxy.log
+{% endif %}
+
+# 3. PostgreSQL 로그 수집: 현재 노드가 'db' 그룹에 속할 경우에만 이 설정 블록이 추가됩니다.
+{% if 'db' in group_names %}
+  - job_name: postgresql
+    static_configs:
+    - targets:
+        - localhost
+      labels:
+        job: postgresql
+        host: {{ inventory_hostname }}
+        __path__: /var/log/postgresql/*.log # PostgreSQL 기본 로그 경로 지정
+{% endif %}

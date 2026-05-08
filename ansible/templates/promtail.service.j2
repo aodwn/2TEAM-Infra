@@ -1,0 +1,21 @@
+# ==============================================================================
+# Promtail Systemd 서비스 유닛 파일
+# ==============================================================================
+# 역할: OS 부팅 시 promtail(로그 수집기) 데몬을 백그라운드로 자동 실행합니다.
+[Unit]
+Description=Promtail service
+After=network.target
+
+[Service]
+Type=simple
+# 보안을 위해 root 대신 전용 계정(prometheus)으로 실행. 
+# (단, /var/log를 읽기 위해 adm 그룹이 필요함 - playbook에서 설정됨)
+User=prometheus
+# 실행할 바이너리 경로와 설정 파일 위치 지정
+ExecStart=/usr/local/bin/promtail-linux-amd64 -config.file=/etc/promtail/config.yml
+# 비정상 종료(크래시) 시 20초 대기 후 자동으로 재시작되도록 설정 (Self-healing)
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target
