@@ -9,19 +9,42 @@
 ## 아키텍처 개요
 
 ```
-온프레미스 (도쿄 리전)                     AWS 서울 리전
-──────────────────────                   ──────────────────────
-HAProxy (Active-Active)                  CloudFront → WAF → ALB
-App Server (Spring Boot / JS)    ←CDC→   EKS (Burst/DR)
-DB Primary (PostgreSQL)          ←CDC→   RDS PostgreSQL
-DB Replica                               S3 (WAL 아카이빙)
-Harbor (이미지 레지스트리)       →Push→  ECR
+온프레미스 (도쿄 리전 ap-northeast-1)        AWS 서울 리전 (ap-northeast-2)
+─────────────────────────────────────       ──────────────────────────────────
+HAProxy (Active-Active, Let's Encrypt)      CloudFront → WAF → ALB
+App Server (Spring Boot / React)   ←CDC→   EKS + Karpenter (Burst/DR)
+DB Primary (PostgreSQL 14)         ←DMS→   RDS PostgreSQL (서울 Replica)
+DB Standby (Streaming Replication)          S3 (WAL 아카이빙)
+Harbor (이미지 레지스트리)         →Rep→   ECR (자동 복제)
+NFS (정적 파일 / 업로드)
+Prometheus + Grafana + Loki (모니터링)
 
-             Direct Connect / VPC Peering
+              VPC Peering (도쿄 ↔ 서울)
 ```
 
-**시나리오 1 (Burst)**: 온프레 과부하 → 서울 EKS로 트래픽 분산 (Route53 70/30)  
+**시나리오 1 (Burst)**: 온프레 HPA 포화 → 서울 EKS로 트래픽 분산 (Route53 60/40)
 **시나리오 2 (DR)**: 온프레 전체 마비 → Route53 헬스체크 자동 전환 → 서울 EKS + RDS
+
+---
+
+## 기술 스택
+
+| 영역 | 기술 |
+|---|---|
+| IaC | Terraform (modular, remote state) |
+| 구성 관리 | Ansible (16개 플레이북) |
+| 컨테이너 오케스트레이션 | Kubernetes (Kubespray), EKS |
+| 노드 자동 프로비저닝 | Karpenter v1.1.0 |
+| GitOps | ArgoCD |
+| 앱 패키징 | Helm Chart |
+| 이미지 레지스트리 | Harbor → ECR 복제 |
+| DB | PostgreSQL 14 (Primary/Standby), AWS RDS |
+| CDC | AWS DMS (정방향/역방향) |
+| 모니터링 | Prometheus + Grafana + Loki + Alertmanager + Blackbox Exporter |
+| 로그 수집 | Promtail → Loki |
+| L7 로드밸런서 | HAProxy (Let's Encrypt DNS-01 TLS) |
+| DNS/트래픽 제어 | AWS Route53 (가중치 기반 + 헬스체크) |
+| CI/CD | GitHub Actions + Self-hosted Runner |
 
 ---
 
@@ -30,43 +53,119 @@ Harbor (이미지 레지스트리)       →Push→  ECR
 ```
 .
 ├── terraform/
-│   ├── onpre/              # 온프레미스 AWS 리소스 (도쿄 리전)
-│   │   ├── instances.tf    # EC2 인스턴스 (App, DB, Automation 등)
-│   │   ├── iam.tf          # IAM Role / 정책
-│   │   ├── security_groups.tf
-│   │   └── ...
-│   └── cloud/              # 서울 리전 클라우드 리소스
-│       ├── 1-network/      # VPC, 서브넷, ECR, S3, Peering
-│       ├── 2-security/     # WAF, 보안 그룹
-│       ├── 3-compute/      # EKS, RDS, ALB, DMS, CloudFront
-│       └── modules/        # 재사용 모듈 (rds, eks, ecr, alb 등)
+│   ├── onpre/                    # 온프레미스 AWS 리소스 (도쿄 리전)
+│   │   ├── vpc.tf                # VPC, 서브넷, 라우팅
+│   │   ├── instances.tf          # EC2 (App, DB, Bastion, Automation, Storage, Proxy)
+│   │   ├── iam.tf / iam_proxy.tf # IAM Role / 정책 (S3, Route53, DMS 등)
+│   │   ├── security_groups.tf    # 보안 그룹
+│   │   └── subnets.tf
+│   └── cloud/                    # 서울 리전 클라우드 리소스
+│       ├── 1-network/            # VPC, 서브넷, ECR, S3, VPC Peering
+│       ├── 2-security/           # WAF, 보안 그룹
+│       ├── 3-compute/            # EKS, RDS, ALB, DMS, CloudFront, CloudTrail
+│       └── modules/              # 재사용 모듈
+│           ├── alb/              # Application Load Balancer
+│           ├── cloudfront/       # CloudFront 배포
+│           ├── cloudtrail/       # 감사 로그
+│           ├── connectivity/     # VPC Peering / 연결
+│           ├── dms/              # Database Migration Service
+│           ├── ecr/              # Elastic Container Registry
+│           ├── eks/              # EKS 클러스터 + ALB Controller
+│           ├── rds/              # RDS PostgreSQL
+│           ├── route53/          # DNS + 헬스체크
+│           ├── s3/               # WAL 아카이빙 / 덤프 버킷
+│           ├── vpc/              # VPC
+│           └── waf/              # Web Application Firewall
 │
 ├── ansible/
 │   ├── group_vars/
-│   │   └── all.yml         # 전체 변수 (scripts/setup-vars.sh로 자동 채움)
-│   ├── inventory/
-│   │   └── hosts.ini       # 서버 인벤토리
-│   ├── 0_install-k8s.yml
-│   ├── 1_install-postgresql.yml
-│   ├── 2_setup-replication.yml
-│   ├── 8_install-harbor.yml
-│   ├── 15_setup-eks-karpenter.yml  # 클라우드 전용 (EKS Karpenter + app-secret)
-│   ├── 16_setup-burst-cron.yml     # 클라우드 전용 (automation-01 크론 등록)
-│   └── site.yml            # 전체 실행 (온프레미스)
+│   │   ├── all.yml               # 전체 공통 변수 (setup-vars.sh로 자동 채움)
+│   │   ├── app.yml               # 앱 서버 변수
+│   │   ├── automation.yml        # Automation 서버 변수
+│   │   ├── control_plane.yml     # K8s 컨트롤 플레인 변수
+│   │   ├── harbor_nfs.yml        # Harbor / NFS 서버 변수
+│   │   └── workers.yml           # K8s 워커 노드 변수
+│   ├── inventory/hosts.ini       # 서버 인벤토리
+│   ├── templates/                # Jinja2 템플릿
+│   │   ├── haproxy.cfg.j2        # HAProxy 설정
+│   │   ├── harbor.yml.j2         # Harbor 설정
+│   │   ├── pg_hba.conf.j2        # PostgreSQL 접근 제어
+│   │   ├── backup.sh.j2          # DB 백업 스크립트
+│   │   ├── promtail-config.yml.j2 # Promtail 로그 수집 설정
+│   │   └── ...
+│   ├── 0_install-k8s.yml         # Kubespray K8s 클러스터 구성
+│   ├── 1_install-postgresql.yml  # PostgreSQL 14 설치
+│   ├── 2_setup-replication.yml   # Streaming Replication 설정
+│   ├── 3_setup-backup.yml        # S3 WAL 아카이빙 + pg_dump 크론
+│   ├── 7_install-nfs.yml         # NFS 서버 설치
+│   ├── 8_install-harbor.yml      # Harbor 레지스트리 설치
+│   ├── 9_install-runner.yml      # GitHub Self-hosted Runner 설치
+│   ├── 10_configure-docker-registry.yml  # Docker insecure-registry 설정
+│   ├── 11_setup-k8s-resources.yml        # K8s 초기 리소스 + 앱 배포
+│   ├── 12_install-monitoring-agents.yml  # Node Exporter + Promtail (VM)
+│   ├── 13_install-haproxy.yml            # HAProxy + Let's Encrypt TLS
+│   ├── 14_deploy-monitoring-stack.yml    # Prometheus/Grafana/Loki 배포
+│   ├── 14_failback-db.yml                # DB 손상 시 RDS→온프레 복구
+│   ├── 15_setup-eks-karpenter.yml        # EKS Karpenter 설치 (클라우드 전용)
+│   ├── 16_setup-burst-cron.yml           # Burst 자동화 크론 등록 (클라우드 전용)
+│   └── site.yml                          # 온프레미스 전체 실행 순서
 │
 ├── k8s/
-│   ├── charts/hometax/     # Helm 차트
-│   │   ├── values.yaml     # 온프레 기본값
-│   │   └── values-dr.yaml  # DR 환경 override (ECR 이미지 + RDS)
-│   ├── karpenter/          # Karpenter NodePool / EC2NodeClass
+│   ├── argocd/                   # ArgoCD GitOps 설정
+│   │   ├── application.yaml      # 앱 배포 Application
+│   │   ├── argocd-ingress.yaml   # ArgoCD Ingress
+│   │   ├── ingress-apps.yaml     # ingress-nginx App
+│   │   └── monitoring-apps.yaml  # 모니터링 스택 App
+│   ├── charts/hometax/           # Helm 차트 (frontend + backend)
+│   │   ├── templates/            # ConfigMap, Deployment, HPA, Ingress, NetworkPolicy, Service
+│   │   ├── values.yaml           # 온프레미스 기본값
+│   │   ├── values-dr.yaml        # DR 환경 override (ECR 이미지 + RDS)
+│   │   └── image-tags.yaml       # CI/CD에서 자동 갱신되는 이미지 태그
+│   ├── cluster/
+│   │   ├── namespaces.yaml       # prod / monitoring / cicd Namespace
+│   │   ├── storageclass-ebs-gp3.yaml  # EBS gp3 StorageClass (서울 DR)
+│   │   └── kubespray-hosts.yaml  # Kubespray 클러스터 구성
+│   ├── ingress-nginx/            # ingress-nginx Helm values
+│   ├── karpenter/
+│   │   ├── ec2nodeclass.yaml     # EC2NodeClass (AMI, 서브넷, SG)
+│   │   └── nodepool.yaml         # NodePool (인스턴스 타입, 스케일링 정책)
+│   ├── monitoring/
+│   │   ├── values.yaml           # kube-prometheus-stack (Prometheus/Grafana/Alertmanager)
+│   │   ├── loki-values.yaml      # Loki 스택
+│   │   ├── blackbox-values.yaml  # Blackbox Exporter (HAProxy 엔드포인트 프로빙)
+│   │   ├── custom/               # 커스텀 리소스
+│   │   │   ├── backend-servicemonitor.yaml      # Backend ServiceMonitor
+│   │   │   ├── grafana-ingress.yaml             # Grafana Ingress
+│   │   │   ├── postgres-dashboard-configmap.yaml
+│   │   │   └── traffic-overload-rules.yaml      # Burst 트리거 알람 룰
+│   │   └── dashboards/
+│   │       └── postgres-overview.json           # PostgreSQL 커스텀 대시보드
+│   ├── prod/                     # 온프레미스 K8s 매니페스트
+│   │   ├── configmap-onprem.yaml # 평상시 ConfigMap (도쿄 DB)
+│   │   ├── deployments.yaml      # frontend + backend Deployment
+│   │   ├── services.yaml         # ClusterIP + postgres ExternalName
+│   │   ├── ingress.yaml          # nginx-ingress
+│   │   ├── hpa-pdb.yaml          # HPA (CPU 70%) + PDB
+│   │   └── networkpolicy.yaml    # NetworkPolicy
+│   ├── rbac/rbac.yaml            # RBAC 설정
+│   ├── vault/values.yaml.j2      # Vault (비활성, 향후 시크릿 관리용)
 │   └── scripts/
-│       ├── burst.sh        # S1: 서울 EKS 배포 + Route53 70/30
-│       └── failback.sh     # S2: 온프레 복구 후 DMS 재시작
+│       ├── burst.sh              # S1: 서울 EKS 배포 + Route53 60/40 전환
+│       ├── failback.sh           # 온프레 복구 후 DMS 원복
+│       ├── full-deploy.sh        # 전체 배포 자동화
+│       ├── push-images-to-harbor.sh  # Harbor 이미지 푸시
+│       └── setup-nginx-ingress.sh    # ingress-nginx 초기 설치
 │
 ├── scripts/
-│   └── setup-vars.sh       # terraform output → all.yml 자동 업데이트
+│   └── setup-vars.sh             # terraform output → all.yml 자동 업데이트
 │
-└── monitoring/             # Prometheus, Grafana, Loki 설정
+└── docs/                         # 운영 가이드 및 트러블슈팅 문서
+    ├── haproxy_guide.md
+    ├── monitoring_guide.md
+    ├── monitoring_improvement_2026-04.md
+    ├── argocd-first-setup.md
+    ├── subdomain-routing.md
+    └── automation/               # 자동화 점검 체크리스트
 ```
 
 ---
@@ -111,13 +210,16 @@ bash scripts/setup-vars.sh
 ```bash
 cd ansible
 
-# 온프레미스 전체 실행
+# 온프레미스 전체 실행 (site.yml 순서대로 자동 진행)
 ansible-playbook -i inventory/hosts.ini site.yml
 
-# 온프레미스 개별 실행
+# 개별 실행 예시
 ansible-playbook -i inventory/hosts.ini 1_install-postgresql.yml
 ansible-playbook -i inventory/hosts.ini 8_install-harbor.yml
+ansible-playbook -i inventory/hosts.ini 13_install-haproxy.yml
 ```
+
+**site.yml 실행 순서**: K8s 클러스터 → NFS → Harbor → PostgreSQL → Replication → Backup → Docker Registry 설정 → K8s 리소스 배포 → 검증 → Runner → 모니터링 에이전트 → 모니터링 스택 → HAProxy
 
 #### 클라우드(EKS) 전용 — site.yml과 별도 실행
 
@@ -151,21 +253,20 @@ helm upgrade --install hometax k8s/charts/hometax \
 
 | 항목 | 내용 |
 |---|---|
-| **트리거** | 온프레 HPA `currentReplicas == maxReplicas` 감지 |
+| **트리거** | 온프레 `backend-hpa` `currentReplicas == maxReplicas` 감지 |
 | **자동화** | automation-01 크론 (5분 간격) → `burst.sh --force` 자동 실행 |
-| **전환** | Route53 가중치 onprem: 100 → 70 / cloud: 0 → 30 |
+| **전환** | Route53 가중치 onprem: 100 → 60 / cloud: 0 → 40 |
 | **노드** | Karpenter가 EKS 워커 노드 자동 프로비저닝 |
+| **CDC** | 버스트 시점부터 역방향 DMS (RDS → 온프레) 자동 시작 |
 
 ```bash
-# 수동 실행 (automation-01 또는 로컬)
+# 수동 실행
 ./k8s/scripts/burst.sh           # HPA 상태 확인 후 프롬프트
 ./k8s/scripts/burst.sh --force   # 강제 실행 (크론/자동화용)
 
 # 롤백 (Route53 원복 + EKS 배포 제거)
 ./k8s/scripts/burst.sh --rollback
 ```
-
----
 
 ### S2. DR — 온프레 전체 마비 → 서울 자동 전환
 
@@ -177,9 +278,7 @@ helm upgrade --install hometax k8s/charts/hometax \
 
 > 서울 EKS 파드는 이미 RDS 엔드포인트를 바라보고 있어 DNS 전환만으로 즉시 서비스 가능합니다.
 
----
-
-### S2. Failback — 온프레 복구 후 원복
+### S3. Failback — 온프레 복구 후 원복
 
 | 항목 | 내용 |
 |---|---|
@@ -189,6 +288,45 @@ helm upgrade --install hometax k8s/charts/hometax \
 ```bash
 ./k8s/scripts/failback.sh
 ```
+
+---
+
+## 모니터링
+
+Prometheus + Grafana + Loki + Alertmanager + Blackbox Exporter로 구성되며 ArgoCD를 통해 배포됩니다.
+
+**수집 대상:**
+- K8s 클러스터 내부: kube-state-metrics, Node Exporter (DaemonSet), cAdvisor
+- 외부 VM: Node Exporter (db-01, db-02, proxy-01, proxy-02, bastion, storage-01)
+- DB: PostgreSQL Exporter (db-01, db-02)
+- 엔드포인트 프로빙: Blackbox Exporter (HAProxy)
+
+**알람 룰 (Alertmanager → Slack):**
+
+| 그룹 | 알람 | 심각도 |
+|---|---|---|
+| infra-alerts | NodeDown, DiskUsageHigh, MemoryUsageHigh | critical / warning |
+| db-alerts | PostgreSQLDown, ReplicationLagHigh | critical / warning |
+| service-alerts | PodCrashLooping, HAProxyDown, PodNotReady, BurstTrigger | critical / warning |
+
+**커스텀 대시보드:** PostgreSQL 복제 지연, 쿼리 성능, 연결 수 (`k8s/monitoring/dashboards/postgres-overview.json`)
+
+---
+
+## 이미지 레지스트리 전략
+
+```
+GitHub Actions (CI)
+  → docker build
+  → 도쿄 Harbor push (nts-dr/<image>:<YYYYMMDD-githash>)
+  → Harbor Replication Rule 자동 트리거
+  → 서울 ECR 자동 복제
+  → image-tags.yaml 자동 갱신 (PR)
+```
+
+- **이미지 태그**: `YYYYMMDD-{git-hash}` (latest 사용 금지)
+- **온프레미스**: Harbor에서 pull
+- **DR/Burst**: ECR에서 pull (`values-dr.yaml` override)
 
 ---
 
@@ -228,6 +366,7 @@ helm upgrade --install hometax k8s/charts/hometax \
 | `ecr_frontend_url` | ECR 프론트엔드 이미지 URL | setup-vars.sh 자동 |
 | `eks_cluster_name` | EKS 클러스터 이름 | `hometax-eks-prod` |
 | `karpenter_version` | Karpenter Helm 버전 | `1.1.0` |
+| `slack_webhook_url` | Alertmanager Slack 웹훅 | 수동 |
 
 ---
 
@@ -236,3 +375,14 @@ helm upgrade --install hometax k8s/charts/hometax \
 - Tokyo NAT GW IP는 `terraform/onpre` remote state에서 자동 참조 (`nat_eip_public_ip`)
 - RDS 패스워드는 AWS Secrets Manager 자동 로테이션 적용 (`manage_master_user_password = true`)
 - Harbor → ECR 복제 정책: `nts-dr/**` 이미지 push 시 이벤트 기반 자동 복제
+- Vault 연동은 `k8s/vault/values.yaml.j2`에 준비되어 있으며 현재 비활성 (`vault.enabled: false`)
+
+---
+
+## Related Repositories
+
+| 레포 | 설명 |
+|---|---|
+| [2TEAM-FE](https://github.com/aodwn/2TEAM-FE) | Frontend (React) · Dockerfile 포함 |
+| [2TEAM-BE](https://github.com/aodwn/2TEAM-BE) | Backend (Spring Boot) · Dockerfile 포함 |
+| [2TEAM-Infra](https://github.com/aodwn/2TEAM-Infra) | IaC (Terraform · Ansible · K8s) |
